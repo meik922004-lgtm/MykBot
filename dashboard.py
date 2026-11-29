@@ -6,8 +6,48 @@ import certifi
 from flask import Flask, request, redirect, url_for, session, render_template_string, jsonify
 from pymongo import MongoClient
 from dotenv import load_dotenv
-
+import hmac
+import os
+from datetime import datetime, timezone
+from flask import request, jsonify
+from pymongo import MongoClient, ASCENDING
 load_dotenv()
+
+_sentinel_client = MongoClient(os.getenv("MONGO_URI"))
+_sentinel_db = _sentinel_client[os.getenv("MONGO_DB_NAME", "database0")]
+sentinel_events_col = _sentinel_db["sentinel_events"]
+
+# Auto-delete telemetry after 14 days to save MongoDB free-tier storage
+sentinel_events_col.create_index([("created_at", ASCENDING)], expireAfterSeconds=14 * 86400)
+sentinel_events_col.create_index([("processed", ASCENDING), ("created_at", ASCENDING)])
+
+SENTINEL_API_KEY = os.getenv("SIEM_API_KEY", "")
+
+
+@app.route("/api/sentinel/ingest", methods=["POST"])
+def sentinel_ingest():
+    """Receive batched SOC/NOC/NetAdmin/HelpDesk telemetry from endpoint agent."""
+    provided_key = request.headers.get("X-SENTINEL-KEY", "")
+    if not SENTINEL_API_KEY or not hmac.compare_digest(provided_key, SENTINEL_API_KEY):
+        return jsonify({"error": "Unauthorized"}), 401
+
+    body = request.get_json(silent=True) or {}
+    events = body.get("events", [])
+    if not isinstance(events, list) or not events:
+        return jsonify({"error": "Empty payload"}), 400
+
+    docs = []
+    now = datetime.now(timezone.utc)
+    for ev in events[:100]:
+        if isinstance(ev, dict):
+            ev["processed"] = False
+            ev["created_at"] = now
+            docs.append(ev)
+
+    if docs:
+        sentinel_events_col.insert_many(docs)
+
+    return jsonify({"status": "ok", "ingested": len(docs)}), 200
 
 app = Flask(__name__)
 app.secret_key = os.getenv("FLASK_SECRET")
