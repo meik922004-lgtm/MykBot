@@ -50,7 +50,7 @@ sentinel_events_col = _sentinel_db["sentinel_events"]
 sentinel_events_col.create_index([("created_at", ASCENDING)], expireAfterSeconds=14 * 86400)
 sentinel_events_col.create_index([("processed", ASCENDING), ("created_at", ASCENDING)])
 
-SENTINEL_API_KEY = os.getenv("SENTINEL_API_KEY", "")
+SENTINEL_API_KEY = os.getenv("SIEM_API_KEY", "")
 
 
 @app.route("/api/sentinel/ingest", methods=["POST"])
