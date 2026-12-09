@@ -41,9 +41,9 @@ MAX_ALERT_CACHE_SIZE = 200
 MAX_AUG_DEDUP_CACHE_SIZE = 300
 
 # Donny DM enrichment rate-limit & cache settings
-STOREITEM_CACHE_TTL = 60.0        # Reuse .storeitem query results within 60s
+STOREITEM_CACHE_TTL = 60.0        # Reuse .storeitem query results within 60s for Quick Search
 STOREITEM_MIN_INTERVAL = 4.0      # Minimum delay between DM commands to Donny
-STOREITEM_MULTI_MSG_WINDOW = 1.2  # Collect multi-part Donny DM replies for 1.2s
+STOREITEM_MULTI_MSG_WINDOW = 2.0  # Collect multi-part Donny DM replies for 2.0s
 
 # Daily Market Digest schedule: 21:00 Vietnam Time (UTC+7) == 14:00 UTC
 DIGEST_TIME_UTC = dt_time(hour=14, minute=0, second=0)
@@ -55,15 +55,15 @@ STOREITEM_ROW_PATTERN = re.compile(
     r"\|\s*(.+?)\s*\|\s*([\d,]+)\s*\|\s*([\d,]+)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|",
     re.DOTALL,
 )
-STAT_TAG_PATTERN = re.compile(r"(\[[A-Za-z]{2,4}\])")
 AUGMENT_META_PATTERN = re.compile(
     r"\[([A-Za-z]{2,4})\]\s*Augment.*?\[Slot\s*(\d)\]",
     re.IGNORECASE,
 )
 
-STAT_ALIASES: dict[str, str] = {
+STAT_ALIASES: dict[str, str | tuple[str, ...]] = {
     "at": "attack",
     "atk": "attack",
+    "att": "attack",  # Prevent matching 'Attribute' on elemental lines
     "hp": "hp",
     "sk": "skill",
     "skill": "skill",
@@ -78,12 +78,34 @@ STAT_ALIASES: dict[str, str] = {
     "bl": "block",
     "ev": "evade",
     "ss": "skill",
+    # Element / Attribute aliases
+    "ele": "attribute",
+    "element": "attribute",
+    "attr": "attribute",
+    "fire": "fire",
+    "wood": "wood",
+    "water": "water",
+    "ice": "ice",
+    "wind": "wind",
+    "steel": "steel",
+    "light": "light",
+    "dark": ("dark", "pitch black"),
+    "pb": ("dark", "pitch black"),
+    "pitch black": ("dark", "pitch black"),
+    "earth": ("land", "earth"),
+    "land": ("land", "earth"),
+    "thunder": ("thunder", "lightning"),
+    "lightning": ("thunder", "lightning"),
+    "elec": ("thunder", "lightning"),
 }
 
 
-def _normalize_stat_token(raw: str) -> str:
+def _normalize_stat_tokens(raw: str) -> tuple[str, ...]:
     cleaned = raw.strip().lower()
-    return STAT_ALIASES.get(cleaned, cleaned)
+    if not cleaned:
+        return ()
+    mapped = STAT_ALIASES.get(cleaned, cleaned)
+    return mapped if isinstance(mapped, tuple) else (mapped,)
 
 
 def parse_price_input(raw: str) -> int:
@@ -113,19 +135,11 @@ def _split_name_and_stats(raw_item_text: str) -> tuple[str, str]:
 
 
 def _needs_stat_enrichment(item_name: str) -> Optional[str]:
-    """
-    Return the .storeitem query keyword if the item is an Augment/Chipset
-    whose stats are hidden in the openshop channel.
-    """
-    lower = item_name.lower()
-    if "augment" not in lower and "chipset" not in lower:
-        return None
-    tag_match = STAT_TAG_PATTERN.search(item_name)
-    if tag_match:
-        return tag_match.group(1).lower()
-    if "chipset" in lower:
-        return "chipset"
-    return "augment"
+    """Return exact item name for Augment/Chipset so Donny returns a short, fast DM table."""
+    cleaned = re.sub(r"\s+", " ", item_name).strip().lower()
+    if "augment" in cleaned or "chipset" in cleaned:
+        return cleaned
+    return None
 
 
 def parse_dmw_shop_message(content: str, update_type: str) -> Optional[dict[str, Any]]:
@@ -277,18 +291,28 @@ def _matches_augment_rule(aug: dict[str, Any], cost: float, rule: dict[str, Any]
     if max_price > 0 and cost > max_price:
         return False
 
-    # 5. Primary stat filter (especially for Slot 2-4-6)
-    req_primary = _normalize_stat_token(str(rule.get("primary", "")))
-    if req_primary:
-        if not aug["primary"] or req_primary not in aug["primary"].lower():
+    # 5. Primary stat filter (supports 'none'/'empty' for Augments without a Primary stat)
+    raw_prim = str(rule.get("primary", "")).strip().lower()
+    if raw_prim in ("none", "no", "empty"):
+        if aug["primary"]:
             return False
+    else:
+        req_primary_opts = _normalize_stat_tokens(raw_prim)
+        if req_primary_opts:
+            prim_lower = aug["primary"].lower()
+            if not prim_lower or not any(opt in prim_lower for opt in req_primary_opts):
+                return False
 
-    # 6. Secondary stats filter (supports duplicate lines, e.g. ["attack", "attack"])
-    req_secs = [_normalize_stat_token(s) for s in rule.get("secondaries", []) if s.strip()]
-    if req_secs:
+    # 6. Secondary stats filter (supports duplicate lines & element aliases)
+    raw_secs = [s.strip() for s in rule.get("secondaries", []) if s.strip()]
+    if raw_secs:
         available = [s.lower() for s in aug["secondaries"]]
-        for req in req_secs:
-            matched_idx = next((idx for idx, line in enumerate(available) if req in line), None)
+        for raw_req in raw_secs:
+            req_opts = _normalize_stat_tokens(raw_req)
+            matched_idx = next(
+                (idx for idx, line in enumerate(available) if any(opt in line for opt in req_opts)),
+                None,
+            )
             if matched_idx is None:
                 return False
             available.pop(matched_idx)  # Consume matched line so duplicates are enforced
@@ -300,7 +324,7 @@ class MarketLiveEngineMixin:
     """
     Mixin for ShopTracker providing:
     1. 24/7 Discord Gateway listener via pure aiohttp + automatic Donny DM `.storeitem` stats lookup.
-    2. Real-time Augment Stat Sniper (Set, Slot, Primary, Secondary, Min Lines, Max Price) via DM.
+    2. Real-time Augment Stat Sniper (Set, Slot, Primary, Secondary, Element, Min Lines, Max Price) via DM.
     3. On-Demand Quick Augment Search (queries live Donny DM with 24h DB fallback).
     4. Real-time Cheap Deal & Price Spike DM alerts with full item stats & DMW currency formatting.
     5. Automated Nightly Market Digest (24h summary) sent via DM to opted-in subscribers.
@@ -535,6 +559,7 @@ class MarketLiveEngineMixin:
 
         token = os.getenv("DMW_CLONE_TOKEN", "").strip()
         if not token or not self._donny_bot_id:
+            logger.warning("[MarketLive] Cannot query Donny DM: missing DMW_CLONE_TOKEN or DONNY_BOT_ID.")
             return []
 
         async with self._storeitem_lock:
@@ -576,7 +601,7 @@ class MarketLiveEngineMixin:
                     self._storeitem_cache[kw_key] = (time.monotonic(), rows)
                     return rows
                 except asyncio.TimeoutError:
-                    logger.debug("[MarketLive] Timed out waiting for Donny DM reply for '%s'", kw_key)
+                    logger.warning("[MarketLive] Timed out waiting for Donny DM reply for '%s'", kw_key)
                     return []
                 except Exception as exc:
                     logger.warning("[MarketLive] Error querying Donny DM: %s", exc)
@@ -597,12 +622,17 @@ class MarketLiveEngineMixin:
         if not keywords_needed:
             return
 
+        # Wait 1.5s so Donny finishes indexing the newly opened shop before .storeitem is queried
+        await asyncio.sleep(1.5)
+
         fetched_rows: list[dict[str, Any]] = []
-        for kw in keywords_needed:
-            rows = await self._query_donny_storeitem(kw)
+        for kw in list(keywords_needed)[:3]:
+            rows = await self._query_donny_storeitem(kw, force_refresh=True)
+            logger.info("[MarketLive] Donny DM lookup '%s' -> %d row(s)", kw, len(rows))
             fetched_rows.extend(rows)
 
         if not fetched_rows:
+            logger.warning("[MarketLive] Donny DM returned 0 rows for shop '%s'", shop_data.get("shop_name"))
             return
 
         target_shop = shop_data.get("shop_name", "").lower().strip()
@@ -624,6 +654,7 @@ class MarketLiveEngineMixin:
                 same_item = row["item_name"].lower() == item_base and row["cost"] == item_cost
                 if same_shop and same_item:
                     item["stats"] = row["stats"]
+                    logger.info("[MarketLive] Matched stats for %s: %s", item_base, row["stats"])
                     break
 
     async def process_live_shop_payload(self, shop_data: dict[str, Any]):
@@ -707,7 +738,7 @@ class MarketLiveEngineMixin:
                     inline=False,
                 )
             embed.add_field(name="⌨️ Quick Copy", value=f"```/shop {shop_name}```", inline=False)
-            embed.set_footer(text="Manage filters: /menu -> Market Hub -> Deal & Digest Alerts -> Augment Filters")
+            embed.set_footer(text="Manage filters: /menu -> Market Hub -> Augment Filters")
 
             user = self.bot.get_user(uid)
             if user is None:
@@ -728,7 +759,7 @@ class MarketLiveEngineMixin:
         Returns (matched_list_sorted_by_cost, data_source_label).
         """
         selected_sets = [s.lower() for s in rule.get("sets", []) if s]
-        query_keywords = [f"[{s}]" for s in selected_sets[:3]] if selected_sets else ["augment"]
+        query_keywords = [f"[{s}] augment" for s in selected_sets[:3]] if selected_sets else ["augment"]
 
         raw_rows: list[dict[str, Any]] = []
         for kw in query_keywords:
@@ -737,7 +768,6 @@ class MarketLiveEngineMixin:
 
         source_label = "Live Donny Scan"
         if not raw_rows:
-            # Fallback to recent 24h database records containing stats
             source_label = "Recent 24h Cache (Donny DM unavailable)"
             since = datetime.now(timezone.utc) - timedelta(hours=24)
             cursor = market_history_col.find(
@@ -1566,7 +1596,7 @@ def _build_aug_filters_embed(rules: list[dict[str, Any]]) -> discord.Embed:
             inline=False,
         )
     embed.set_footer(
-        text="Shortcuts: at, hp, sk, cd, de, ds, ht • Duplicate subs supported (e.g. attack, attack)"
+        text="Shortcuts: at, hp, sk, cd, de, ds, ht, ele, fire, dark, earth, thunder • Duplicate subs supported"
     )
     return embed
 
@@ -1579,14 +1609,14 @@ class _AugmentStatsModal(discord.ui.Modal, title="🧬 Set Augment Stats & Price
         max_length=2,
     )
     primary_input = discord.ui.TextInput(
-        label="Primary Stat (for Slot 2/4/6 — optional)",
-        placeholder="e.g. attack, max hp, defense, max ds, skill",
+        label="Primary Stat (Slot 2/4/6 or 'none' — optional)",
+        placeholder="e.g. attack, max hp, defense, max ds, none",
         required=False,
         max_length=60,
     )
     secondary_input = discord.ui.TextInput(
         label="Secondary Stats (comma-separated, optional)",
-        placeholder="e.g. attack, skill  OR  attack, attack",
+        placeholder="e.g. attack, skill  OR  fire, wood  OR  ele, ele",
         required=False,
         max_length=120,
     )
@@ -1791,14 +1821,14 @@ class _AugmentQuickSearchModal(discord.ui.Modal, title="🔍 Quick Augment Searc
         max_length=2,
     )
     primary_input = discord.ui.TextInput(
-        label="Primary Stat (Slot 2/4/6 — optional)",
-        placeholder="e.g. attack, max hp, defense, max ds",
+        label="Primary Stat (Slot 2/4/6 or 'none' — optional)",
+        placeholder="e.g. attack, max hp, defense, max ds, none",
         required=False,
         max_length=60,
     )
     secondary_input = discord.ui.TextInput(
         label="Required Secondary Stats (comma-separated)",
-        placeholder="e.g. attack, skill  OR  attack, attack",
+        placeholder="e.g. attack, skill  OR  fire, wood  OR  ele, ele",
         required=False,
         max_length=120,
     )
@@ -1882,7 +1912,7 @@ class _AugmentQuickSearchModal(discord.ui.Modal, title="🔍 Quick Augment Searc
         if len(matches) > 8:
             embed.set_footer(text=f"Showing top 8 cheapest out of {len(matches)} matching listings.")
         else:
-            embed.set_footer(text="Shortcuts supported: at, hp, sk, cd, de, ds, ht")
+            embed.set_footer(text="Shortcuts: at, hp, sk, cd, de, ds, ht, ele, fire, dark, earth, thunder")
 
         await interaction.followup.send(embed=embed, ephemeral=True)
 
