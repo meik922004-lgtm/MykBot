@@ -26,23 +26,106 @@ user_slots_col = db["user_slots"]
 
 # Discord Gateway & source channels (configured via environment variables)
 DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
+DISCORD_API_BASE = "https://discord.com/api/v10"
 SHOP_OPEN_CHANNEL_ID = int(os.getenv("DMW_SHOP_OPEN_CHANNEL_ID", "1371914477070712900"))
 SHOP_SOLD_CHANNEL_ID = int(os.getenv("DMW_SHOP_SOLD_CHANNEL_ID", "1468567492267081789"))
+DONNY_BOT_ID = int(os.getenv("DMW_DONNY_BOT_ID", "0"))  # Auto-detected from openshop author if 0
 
 # Anomaly detection & RAM-safe cache limits (Render Free tier)
 WHALE_SPIKE_RATIO = 1.35          # +35% sold price above 7-day normal price
 DUMP_DROP_RATIO = 0.70            # -30% listing price below 7-day normal price
-MIN_ANOMALY_PRICE = 500_000       # Ignore cheap items under 100M (100,000 Bits)
+MIN_ANOMALY_PRICE = 100_000       # Ignore cheap items under 100M (100,000 Bits)
 MIN_HISTORY_SAMPLES = 5           # Minimum 7-day data points to prevent noise
 ALERT_COOLDOWN_SECONDS = 12 * 3600
 MAX_ALERT_CACHE_SIZE = 200
+MAX_AUG_DEDUP_CACHE_SIZE = 300
+
+# Donny DM enrichment rate-limit & cache settings
+STOREITEM_CACHE_TTL = 60.0        # Reuse .storeitem query results within 60s
+STOREITEM_MIN_INTERVAL = 4.0      # Minimum delay between DM commands to Donny
+STOREITEM_MULTI_MSG_WINDOW = 1.2  # Collect multi-part Donny DM replies for 1.2s
 
 # Daily Market Digest schedule: 21:00 Vietnam Time (UTC+7) == 14:00 UTC
 DIGEST_TIME_UTC = dt_time(hour=14, minute=0, second=0)
 
-# Precompiled regex patterns matching DMW shop table format
+# Precompiled regex patterns matching DMW shop & Donny .storeitem tables
 SHOP_HEADER_PATTERN = re.compile(r"Shop Name:\s*(.*)\nOwner:\s*(.*)\nMap:\s*(.*)")
 SHOP_ITEM_PATTERN = re.compile(r"\|\s*([^|]+?)\s*\|\s*([\d,]+)\s*\|\s*([\d,]+)\s*\|")
+STOREITEM_ROW_PATTERN = re.compile(
+    r"\|\s*(.+?)\s*\|\s*([\d,]+)\s*\|\s*([\d,]+)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|",
+    re.DOTALL,
+)
+STAT_TAG_PATTERN = re.compile(r"(\[[A-Za-z]{2,4}\])")
+AUGMENT_META_PATTERN = re.compile(
+    r"\[([A-Za-z]{2,4})\]\s*Augment.*?\[Slot\s*(\d)\]",
+    re.IGNORECASE,
+)
+
+STAT_ALIASES: dict[str, str] = {
+    "at": "attack",
+    "atk": "attack",
+    "hp": "hp",
+    "sk": "skill",
+    "skill": "skill",
+    "cd": "crit",
+    "ct": "crit",
+    "crit": "crit",
+    "de": "defense",
+    "def": "defense",
+    "ds": "ds",
+    "ht": "hit rate",
+    "hit": "hit rate",
+    "bl": "block",
+    "ev": "evade",
+    "ss": "skill",
+}
+
+
+def _normalize_stat_token(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    return STAT_ALIASES.get(cleaned, cleaned)
+
+
+def parse_price_input(raw: str) -> int:
+    """Convert user input like '50T', '200M', or '50000000' into raw DMW Bits."""
+    text = raw.strip().upper().replace(",", "").replace(" ", "")
+    if not text:
+        return 0
+    try:
+        if text.endswith("T"):
+            return int(float(text[:-1]) * 1_000_000)
+        if text.endswith("M"):
+            return int(float(text[:-1]) * 1_000)
+        if text.endswith("B"):
+            return int(float(text[:-1]))
+        return int(float(text))
+    except ValueError:
+        return 0
+
+
+def _split_name_and_stats(raw_item_text: str) -> tuple[str, str]:
+    """Separate base item name (for clean chart history) from detailed stats after ' - '."""
+    cleaned = re.sub(r"\s+", " ", raw_item_text).strip()
+    if " - " in cleaned:
+        base_name, stats = cleaned.split(" - ", 1)
+        return base_name.strip(), stats.strip()
+    return cleaned, ""
+
+
+def _needs_stat_enrichment(item_name: str) -> Optional[str]:
+    """
+    Return the .storeitem query keyword if the item is an Augment/Chipset
+    whose stats are hidden in the openshop channel.
+    """
+    lower = item_name.lower()
+    if "augment" not in lower and "chipset" not in lower:
+        return None
+    tag_match = STAT_TAG_PATTERN.search(item_name)
+    if tag_match:
+        return tag_match.group(1).lower()
+    if "chipset" in lower:
+        return "chipset"
+    return "augment"
 
 
 def parse_dmw_shop_message(content: str, update_type: str) -> Optional[dict[str, Any]]:
@@ -64,16 +147,17 @@ def parse_dmw_shop_message(content: str, update_type: str) -> Optional[dict[str,
         if not match:
             continue
 
-        item_name = match.group(1).strip()
+        base_name, stats = _split_name_and_stats(match.group(1))
         try:
             cost = int(match.group(2).replace(",", ""))
             quantity = int(match.group(3).replace(",", ""))
         except ValueError:
             continue
 
-        if item_name and cost > 0:
+        if base_name and cost > 0:
             items.append({
-                "item_name": item_name,
+                "item_name": base_name,
+                "stats": stats,
                 "cost": cost,
                 "quantity": quantity,
             })
@@ -90,19 +174,149 @@ def parse_dmw_shop_message(content: str, update_type: str) -> Optional[dict[str,
     }
 
 
+def parse_donny_storeitem_table(content: str) -> list[dict[str, Any]]:
+    """
+    Parse multi-line ASCII table returned by Donny's `.storeitem` command in DM.
+    Handles both the first message (with header) and continuation messages (without header).
+    Columns: | Item | Cost | Quantity | Shop Name | Owner | Map |
+    """
+    if not content or "|" not in content:
+        return []
+
+    cleaned_lines: list[str] = []
+    for line in content.splitlines():
+        stripped = line.strip().strip("`")
+        if not stripped:
+            continue
+        # Skip separator lines like |---|---|
+        if set(stripped.replace("|", "").replace("-", "").strip()) == set():
+            continue
+        # Skip table header lines
+        if (
+            stripped.startswith("| Item")
+            or (stripped.startswith("| Cost") and "Quantity" in stripped)
+            or (stripped.startswith("| Map") and stripped.endswith("|") and len(stripped) < 40)
+        ):
+            continue
+        cleaned_lines.append(stripped)
+
+    joined = " ".join(cleaned_lines)
+    results: list[dict[str, Any]] = []
+
+    for match in STOREITEM_ROW_PATTERN.finditer(joined):
+        raw_item, cost_str, qty_str, shop_name, owner, map_name = match.groups()
+        base_name, stats = _split_name_and_stats(raw_item)
+        try:
+            cost = int(cost_str.replace(",", ""))
+            quantity = int(qty_str.replace(",", ""))
+        except ValueError:
+            continue
+
+        results.append({
+            "item_name": base_name,
+            "stats": stats,
+            "cost": cost,
+            "quantity": quantity,
+            "shop_name": re.sub(r"\s+", " ", shop_name).strip(),
+            "owner": re.sub(r"\s+", " ", owner).strip(),
+            "map": re.sub(r"\s+", " ", map_name).strip(),
+        })
+
+    return results
+
+
+def parse_augment_details(item_name: str, stats_str: str) -> Optional[dict[str, Any]]:
+    """Parse Augment set, slot, primary stat, and secondary stats from Donny's output."""
+    meta = AUGMENT_META_PATTERN.search(item_name)
+    if not meta:
+        return None
+
+    aug_set = meta.group(1).upper()
+    slot = int(meta.group(2))
+
+    primary = ""
+    secondaries: list[str] = []
+
+    if stats_str:
+        tokens = [t.strip() for t in stats_str.split("•") if t.strip()]
+        for tok in tokens:
+            if tok.upper().startswith("DP "):
+                continue
+            if "increase" in tok.lower() or "+" not in tok:
+                primary = tok
+            else:
+                secondaries.append(tok)
+
+    return {
+        "set": aug_set,
+        "slot": slot,
+        "primary": primary,
+        "secondaries": secondaries,
+    }
+
+
+def _matches_augment_rule(aug: dict[str, Any], cost: float, rule: dict[str, Any]) -> bool:
+    """Check whether a parsed Augment item satisfies all conditions of a filter or search rule."""
+    # 1. Set filter (e.g. ["AT", "CD"]; empty means any)
+    rule_sets = [s.upper() for s in rule.get("sets", []) if s]
+    if rule_sets and aug["set"] not in rule_sets:
+        return False
+
+    # 2. Slot filter (e.g. [2, 4, 6]; empty means any)
+    rule_slots = [int(s) for s in rule.get("slots", []) if str(s).isdigit()]
+    if rule_slots and aug["slot"] not in rule_slots:
+        return False
+
+    # 3. Minimum number of secondary stat lines (e.g. >= 4 lines)
+    min_sub_lines = int(rule.get("min_sub_lines", 0))
+    if min_sub_lines > 0 and len(aug["secondaries"]) < min_sub_lines:
+        return False
+
+    # 4. Max price filter (optional)
+    max_price = int(rule.get("max_price", 0))
+    if max_price > 0 and cost > max_price:
+        return False
+
+    # 5. Primary stat filter (especially for Slot 2-4-6)
+    req_primary = _normalize_stat_token(str(rule.get("primary", "")))
+    if req_primary:
+        if not aug["primary"] or req_primary not in aug["primary"].lower():
+            return False
+
+    # 6. Secondary stats filter (supports duplicate lines, e.g. ["attack", "attack"])
+    req_secs = [_normalize_stat_token(s) for s in rule.get("secondaries", []) if s.strip()]
+    if req_secs:
+        available = [s.lower() for s in aug["secondaries"]]
+        for req in req_secs:
+            matched_idx = next((idx for idx, line in enumerate(available) if req in line), None)
+            if matched_idx is None:
+                return False
+            available.pop(matched_idx)  # Consume matched line so duplicates are enforced
+
+    return True
+
+
 class MarketLiveEngineMixin:
     """
     Mixin for ShopTracker providing:
-    1. 24/7 Discord Gateway listener via pure aiohttp (no local PC or webhook needed).
-    2. Real-time Cheap Deal & Price Spike DM alerts with native DMW currency formatting.
-    3. Automated Nightly Market Digest (24h summary) sent via DM to opted-in subscribers.
-    4. User opt-in DM subscriptions & custom item keyword filters.
+    1. 24/7 Discord Gateway listener via pure aiohttp + automatic Donny DM `.storeitem` stats lookup.
+    2. Real-time Augment Stat Sniper (Set, Slot, Primary, Secondary, Min Lines, Max Price) via DM.
+    3. On-Demand Quick Augment Search (queries live Donny DM with 24h DB fallback).
+    4. Real-time Cheap Deal & Price Spike DM alerts with full item stats & DMW currency formatting.
+    5. Automated Nightly Market Digest (24h summary) sent via DM to opted-in subscribers.
     """
 
     def _init_market_live_engine(self):
         self._gateway_task: Optional[asyncio.Task] = None
         self._market_alert_cooldowns: OrderedDict[str, float] = OrderedDict()
-        self._dm_alert_dedup: OrderedDict[str, float] = OrderedDict()
+        self._aug_alert_dedup: OrderedDict[str, float] = OrderedDict()
+        self._donny_bot_id: int = DONNY_BOT_ID
+        self._donny_dm_channel_id: Optional[int] = None
+        self._storeitem_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._active_storeitem_buffer: Optional[list[dict[str, Any]]] = None
+        self._storeitem_first_msg_event: Optional[asyncio.Event] = None
+        self._storeitem_lock = asyncio.Lock()
+        self._last_storeitem_query_ts: float = 0.0
 
     def _start_market_live_engine(self):
         if not self.daily_market_digest.is_running():
@@ -128,7 +342,7 @@ class MarketLiveEngineMixin:
             self._gateway_task.cancel()
 
     # =========================================================================
-    # 1. 24/7 PURE-AIOHTTP DISCORD GATEWAY LISTENER
+    # 1. 24/7 PURE-AIOHTTP DISCORD GATEWAY LISTENER + DONNY DM ENRICHMENT
     # =========================================================================
 
     async def _run_clone_gateway_loop(self, token: str):
@@ -228,7 +442,7 @@ class MarketLiveEngineMixin:
                                         user.get("username", "unknown"),
                                     )
                                 elif event_type == "MESSAGE_CREATE":
-                                    await self._on_gateway_message(data)
+                                    asyncio.create_task(self._on_gateway_message(data))
 
                         elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                             break
@@ -237,10 +451,35 @@ class MarketLiveEngineMixin:
                         heartbeat_task.cancel()
 
     async def _on_gateway_message(self, data: dict[str, Any]):
-        """Filter target shop channels and process live shop payloads."""
+        """Handle both public shop channels and Donny DM `.storeitem` responses."""
         try:
             channel_id = int(data.get("channel_id", 0))
         except (ValueError, TypeError):
+            return
+
+        author = data.get("author", {})
+        try:
+            author_id = int(author.get("id", 0))
+        except (ValueError, TypeError):
+            author_id = 0
+
+        # Auto-learn Donny's Bot User ID from the openshop/sold channels
+        if channel_id in (SHOP_OPEN_CHANNEL_ID, SHOP_SOLD_CHANNEL_ID) and author.get("bot") and author_id:
+            if self._donny_bot_id == 0:
+                self._donny_bot_id = author_id
+                logger.info("[MarketLive] Auto-detected Donny Bot ID: %s", author_id)
+
+        # Capture Donny's DM response (supports multi-message replies)
+        if (
+            self._donny_dm_channel_id
+            and channel_id == self._donny_dm_channel_id
+            and author_id == self._donny_bot_id
+        ):
+            parsed_rows = parse_donny_storeitem_table(data.get("content", ""))
+            if parsed_rows and self._active_storeitem_buffer is not None:
+                self._active_storeitem_buffer.extend(parsed_rows)
+                if self._storeitem_first_msg_event and not self._storeitem_first_msg_event.is_set():
+                    self._storeitem_first_msg_event.set()
             return
 
         if channel_id == SHOP_OPEN_CHANNEL_ID:
@@ -254,7 +493,138 @@ class MarketLiveEngineMixin:
         if not parsed:
             return
 
+        # Enrich Augment / Chipset listings with full stats via Donny DM before processing
+        if update_type == "open":
+            await self._enrich_shop_items_via_donny_dm(parsed)
+
         await self.process_live_shop_payload(parsed)
+
+    async def _ensure_donny_dm_channel(self, session: aiohttp.ClientSession, token: str) -> Optional[int]:
+        """Open or retrieve the DM channel ID between the clone account and Donny."""
+        if self._donny_dm_channel_id:
+            return self._donny_dm_channel_id
+        if not self._donny_bot_id:
+            return None
+
+        headers = {"Authorization": token, "Content-Type": "application/json"}
+        try:
+            async with session.post(
+                f"{DISCORD_API_BASE}/users/@me/channels",
+                headers=headers,
+                json={"recipient_id": str(self._donny_bot_id)},
+                timeout=10,
+            ) as resp:
+                if resp.status in (200, 201):
+                    body = await resp.json()
+                    self._donny_dm_channel_id = int(body["id"])
+                    return self._donny_dm_channel_id
+        except Exception as exc:
+            logger.warning("[MarketLive] Failed to open DM channel with Donny: %s", exc)
+        return None
+
+    async def _query_donny_storeitem(self, keyword: str, force_refresh: bool = False) -> list[dict[str, Any]]:
+        """
+        Send `.storeitem <keyword>` to Donny via DM (cached & rate-limited),
+        collect multi-part replies, and return parsed rows.
+        """
+        kw_key = keyword.strip().lower()
+        now = time.monotonic()
+        cached = self._storeitem_cache.get(kw_key)
+        if not force_refresh and cached and (now - cached[0]) < STOREITEM_CACHE_TTL:
+            return cached[1]
+
+        token = os.getenv("DMW_CLONE_TOKEN", "").strip()
+        if not token or not self._donny_bot_id:
+            return []
+
+        async with self._storeitem_lock:
+            now = time.monotonic()
+            cached = self._storeitem_cache.get(kw_key)
+            if not force_refresh and cached and (now - cached[0]) < STOREITEM_CACHE_TTL:
+                return cached[1]
+
+            elapsed = now - self._last_storeitem_query_ts
+            if elapsed < STOREITEM_MIN_INTERVAL:
+                await asyncio.sleep(STOREITEM_MIN_INTERVAL - elapsed)
+
+            async with aiohttp.ClientSession() as session:
+                dm_channel_id = await self._ensure_donny_dm_channel(session, token)
+                if not dm_channel_id:
+                    return []
+
+                self._active_storeitem_buffer = []
+                self._storeitem_first_msg_event = asyncio.Event()
+
+                try:
+                    headers = {"Authorization": token, "Content-Type": "application/json"}
+                    async with session.post(
+                        f"{DISCORD_API_BASE}/channels/{dm_channel_id}/messages",
+                        headers=headers,
+                        json={"content": f".storeitem {kw_key}"},
+                        timeout=10,
+                    ) as resp:
+                        self._last_storeitem_query_ts = time.monotonic()
+                        if resp.status not in (200, 201):
+                            logger.warning("[MarketLive] Donny DM send failed: HTTP %s", resp.status)
+                            return []
+
+                    await asyncio.wait_for(self._storeitem_first_msg_event.wait(), timeout=6.0)
+                    # Wait briefly to capture continuation messages from Donny
+                    await asyncio.sleep(STOREITEM_MULTI_MSG_WINDOW)
+
+                    rows = list(self._active_storeitem_buffer)
+                    self._storeitem_cache[kw_key] = (time.monotonic(), rows)
+                    return rows
+                except asyncio.TimeoutError:
+                    logger.debug("[MarketLive] Timed out waiting for Donny DM reply for '%s'", kw_key)
+                    return []
+                except Exception as exc:
+                    logger.warning("[MarketLive] Error querying Donny DM: %s", exc)
+                    return []
+                finally:
+                    self._active_storeitem_buffer = None
+                    self._storeitem_first_msg_event = None
+
+    async def _enrich_shop_items_via_donny_dm(self, shop_data: dict[str, Any]):
+        """Attach detailed stats from Donny's `.storeitem` DM output onto matching shop items."""
+        keywords_needed: set[str] = set()
+        for item in shop_data.get("items", []):
+            if not item.get("stats"):
+                kw = _needs_stat_enrichment(str(item.get("item_name", "")))
+                if kw:
+                    keywords_needed.add(kw)
+
+        if not keywords_needed:
+            return
+
+        fetched_rows: list[dict[str, Any]] = []
+        for kw in keywords_needed:
+            rows = await self._query_donny_storeitem(kw)
+            fetched_rows.extend(rows)
+
+        if not fetched_rows:
+            return
+
+        target_shop = shop_data.get("shop_name", "").lower().strip()
+        target_owner = shop_data.get("owner", "").lower().strip()
+
+        for item in shop_data.get("items", []):
+            if item.get("stats"):
+                continue
+            item_base = str(item.get("item_name", "")).lower().strip()
+            item_cost = int(item.get("cost", 0))
+
+            for row in fetched_rows:
+                if not row.get("stats"):
+                    continue
+                same_shop = (
+                    row["shop_name"].lower() == target_shop
+                    or (target_owner and row["owner"].lower() == target_owner)
+                )
+                same_item = row["item_name"].lower() == item_base and row["cost"] == item_cost
+                if same_shop and same_item:
+                    item["stats"] = row["stats"]
+                    break
 
     async def process_live_shop_payload(self, shop_data: dict[str, Any]):
         """Fallback pipeline if not overridden by ShopTracker."""
@@ -263,10 +633,188 @@ class MarketLiveEngineMixin:
             "timestamp": datetime.now(timezone.utc),
         }
         await market_history_col.insert_one(doc)
+        if shop_data.get("type") == "open":
+            await self.check_augment_filters(shop_data)
         await self.check_market_anomalies(shop_data)
 
     # =========================================================================
-    # 2. REAL-TIME CHEAP DEAL & PRICE SPIKE DM ALERTS
+    # 2. AUGMENT STAT SNIPER (AUTO DM) & ON-DEMAND QUICK AUGMENT SEARCH
+    # =========================================================================
+
+    async def check_augment_filters(self, shop_data: dict[str, Any]):
+        """Match newly listed Augments against every user's saved Augment stat filters."""
+        parsed_augs: list[tuple[dict[str, Any], dict[str, Any], float]] = []
+        for item in shop_data.get("items", []):
+            name = str(item.get("item_name", ""))
+            stats = str(item.get("stats", ""))
+            cost = self._extract_item_price(item)
+            if cost <= 0:
+                continue
+            aug = parse_augment_details(name, stats)
+            if aug:
+                parsed_augs.append((item, aug, cost))
+
+        if not parsed_augs:
+            return
+
+        cursor = user_slots_col.find(
+            {"augment_filters.0": {"$exists": True}},
+            {"_id": 1, "augment_filters": 1},
+        )
+
+        shop_name = shop_data.get("shop_name", "Unknown")
+        owner = shop_data.get("owner", "Unknown")
+        map_name = shop_data.get("map", "Unknown")
+        now = time.monotonic()
+
+        async for doc in cursor:
+            uid = int(doc["_id"])
+            rules = doc.get("augment_filters", [])
+            matched_entries: list[tuple[dict[str, Any], dict[str, Any], float, str]] = []
+
+            for item, aug, cost in parsed_augs:
+                for rule in rules:
+                    if _matches_augment_rule(aug, cost, rule):
+                        dedup_key = f"{uid}:{owner}:{item['item_name']}:{int(cost)}:{item.get('stats', '')[:40]}"
+                        if dedup_key in self._aug_alert_dedup and (now - self._aug_alert_dedup[dedup_key]) < 900:
+                            break
+                        self._aug_alert_dedup[dedup_key] = now
+                        self._aug_alert_dedup.move_to_end(dedup_key)
+                        if len(self._aug_alert_dedup) > MAX_AUG_DEDUP_CACHE_SIZE:
+                            self._aug_alert_dedup.popitem(last=False)
+                        matched_entries.append((item, aug, cost, rule.get("label", "Custom Filter")))
+                        break
+
+            if not matched_entries:
+                continue
+
+            embed = discord.Embed(
+                title="🧬 Augment Filter Match Found!",
+                description=f"🏪 **{shop_name}** • Seller: `{owner}` • Location: `{map_name}`",
+                color=discord.Color.purple(),
+                timestamp=datetime.now(timezone.utc),
+            )
+            for item, aug, cost, rule_label in matched_entries[:5]:
+                prim_text = aug["primary"] or "N/A"
+                sec_text = " • ".join(aug["secondaries"]) if aug["secondaries"] else "None"
+                embed.add_field(
+                    name=f"{item['item_name']} — **{self._format_currency(cost)}**",
+                    value=(
+                        f"• **Primary:** `{prim_text}`\n"
+                        f"• **Secondary ({len(aug['secondaries'])} lines):** `{sec_text}`\n"
+                        f"• **Matched Filter:** *{rule_label}*"
+                    ),
+                    inline=False,
+                )
+            embed.add_field(name="⌨️ Quick Copy", value=f"```/shop {shop_name}```", inline=False)
+            embed.set_footer(text="Manage filters: /menu -> Market Hub -> Deal & Digest Alerts -> Augment Filters")
+
+            user = self.bot.get_user(uid)
+            if user is None:
+                try:
+                    user = await self.bot.fetch_user(uid)
+                except discord.HTTPException:
+                    continue
+            try:
+                await user.send(embed=embed)
+                await asyncio.sleep(0.25)
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+
+    async def search_augments_live(self, rule: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+        """
+        Query active Consignment Shops via Donny DM for Augments matching `rule`.
+        Falls back to the last 24h of `market_history` if Donny DM is unavailable.
+        Returns (matched_list_sorted_by_cost, data_source_label).
+        """
+        selected_sets = [s.lower() for s in rule.get("sets", []) if s]
+        query_keywords = [f"[{s}]" for s in selected_sets[:3]] if selected_sets else ["augment"]
+
+        raw_rows: list[dict[str, Any]] = []
+        for kw in query_keywords:
+            rows = await self._query_donny_storeitem(kw)
+            raw_rows.extend(rows)
+
+        source_label = "Live Donny Scan"
+        if not raw_rows:
+            # Fallback to recent 24h database records containing stats
+            source_label = "Recent 24h Cache (Donny DM unavailable)"
+            since = datetime.now(timezone.utc) - timedelta(hours=24)
+            cursor = market_history_col.find(
+                {"type": "open", "timestamp": {"$gte": since}, "items.stats": {"$exists": True, "$ne": ""}},
+                {"shop_name": 1, "owner": 1, "map": 1, "items": 1},
+            ).sort("timestamp", -1).limit(100)
+            async for doc in cursor:
+                for it in doc.get("items", []):
+                    raw_rows.append({
+                        "item_name": str(it.get("item_name", "")),
+                        "stats": str(it.get("stats", "")),
+                        "cost": self._extract_item_price(it),
+                        "quantity": int(it.get("quantity", 1)),
+                        "shop_name": doc.get("shop_name", "Unknown"),
+                        "owner": doc.get("owner", "Unknown"),
+                        "map": doc.get("map", "Unknown"),
+                    })
+
+        seen_keys: set[str] = set()
+        matches: list[dict[str, Any]] = []
+
+        for row in raw_rows:
+            name = str(row.get("item_name", ""))
+            stats = str(row.get("stats", ""))
+            cost = float(row.get("cost", 0))
+            if cost <= 0:
+                continue
+
+            aug = parse_augment_details(name, stats)
+            if not aug:
+                continue
+
+            if _matches_augment_rule(aug, cost, rule):
+                dedup = f"{row.get('owner', '')}:{name}:{int(cost)}:{stats}"
+                if dedup in seen_keys:
+                    continue
+                seen_keys.add(dedup)
+                matches.append({
+                    **row,
+                    "aug": aug,
+                })
+
+        matches.sort(key=lambda x: x["cost"])
+        return matches, source_label
+
+    async def open_augment_filter_manager(self, interaction: discord.Interaction):
+        """Open the interactive Augment Filter manager for the user."""
+        doc = await user_slots_col.find_one({"_id": interaction.user.id}, {"augment_filters": 1})
+        rules = doc.get("augment_filters", []) if doc else []
+        embed = _build_aug_filters_embed(rules)
+        view = AugmentFilterManagerView(self, interaction.user.id, rules)
+        if interaction.response.is_done():
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+    async def open_augment_quick_search(self, interaction: discord.Interaction):
+        """Open the interactive On-Demand Quick Augment Search panel."""
+        embed = discord.Embed(
+            title="🔍 Quick Augment Search (Live)",
+            description=(
+                "Search active Consignment Shops right now by **Set**, **Slot**, "
+                "**Minimum Secondary Lines**, **Primary Stat**, **Secondary Stats**, and **Max Price**.\n\n"
+                "1. Pick **Set(s)** (optional — up to 3 sets per live scan).\n"
+                "2. Pick **Slot(s)** (optional).\n"
+                "3. Click **Next: Enter Stats & Search**."
+            ),
+            color=discord.Color.teal(),
+        )
+        view = AugmentQuickSearchView(self, interaction.user.id)
+        if interaction.response.is_done():
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+    # =========================================================================
+    # 3. REAL-TIME CHEAP DEAL & PRICE SPIKE DM ALERTS (WITH DETAILED STATS)
     # =========================================================================
 
     def _is_anomaly_on_cooldown(self, cooldown_key: str) -> bool:
@@ -303,24 +851,27 @@ class MarketLiveEngineMixin:
     async def check_market_anomalies(self, shop_data: dict[str, Any]):
         """
         Detect notable price drops (Cheap Deals) and high-value buyouts (Price Spikes)
-        and send Direct Messages exclusively to opted-in users.
+        and send Direct Messages with full item stats exclusively to opted-in users.
         """
         update_type = shop_data.get("type", "open")
         item_map: dict[str, dict[str, Any]] = {}
 
         for item in shop_data.get("items", []):
             raw_name = str(item.get("item_name", "")).strip()
+            stats = str(item.get("stats", "")).strip()
             price = self._extract_item_price(item)
             if not raw_name or price <= 0:
                 continue
             key = raw_name.lower()
             if key not in item_map:
-                item_map[key] = {"display_name": raw_name.title(), "price": price}
+                item_map[key] = {"display_name": raw_name.title(), "price": price, "stats": stats}
             else:
                 if update_type == "open" and price < item_map[key]["price"]:
                     item_map[key]["price"] = price
+                    item_map[key]["stats"] = stats
                 elif update_type == "sold" and price > item_map[key]["price"]:
                     item_map[key]["price"] = price
+                    item_map[key]["stats"] = stats
 
         if not item_map:
             return
@@ -347,7 +898,7 @@ class MarketLiveEngineMixin:
             {"$group": {"_id": "$item_key", "prices": {"$push": "$price"}}},
         ]
 
-        alerts: list[tuple[str, str, float, float, float]] = []
+        alerts: list[tuple[str, str, float, float, float, str]] = []
         async for row in market_history_col.aggregate(pipeline):
             key = row["_id"]
             hist_prices = [float(p) for p in row.get("prices", []) if p and p > 0]
@@ -356,8 +907,8 @@ class MarketLiveEngineMixin:
 
             median_price = statistics.median(hist_prices)
             cur_price = item_map[key]["price"]
+            item_stats = item_map[key]["stats"]
 
-            # Ignore low-value items (e.g., 2M-4M cards) to prevent noisy alerts
             if max(cur_price, median_price) < MIN_ANOMALY_PRICE or median_price <= 0:
                 continue
 
@@ -366,10 +917,10 @@ class MarketLiveEngineMixin:
 
             if update_type == "sold" and ratio >= WHALE_SPIKE_RATIO:
                 if not self._is_anomaly_on_cooldown(f"whale:{key}"):
-                    alerts.append(("SPIKE", item_map[key]["display_name"], cur_price, median_price, pct_change))
+                    alerts.append(("SPIKE", item_map[key]["display_name"], cur_price, median_price, pct_change, item_stats))
             elif update_type == "open" and ratio <= DUMP_DROP_RATIO:
                 if not self._is_anomaly_on_cooldown(f"dump:{key}"):
-                    alerts.append(("DEAL", item_map[key]["display_name"], cur_price, median_price, pct_change))
+                    alerts.append(("DEAL", item_map[key]["display_name"], cur_price, median_price, pct_change, item_stats))
 
         if not alerts:
             return
@@ -388,17 +939,20 @@ class MarketLiveEngineMixin:
             timestamp=datetime.now(timezone.utc),
         )
 
-        for kind, name, cur_p, med_p, pct in top_alerts:
+        searchable_texts: list[str] = []
+        for kind, name, cur_p, med_p, pct, item_stats in top_alerts:
             cur_str = self._format_currency(cur_p)
             med_str = self._format_currency(med_p)
+            searchable_texts.append(f"{name.lower()} {item_stats.lower()}".strip())
 
+            stats_line = f"\n• **Stats:** `{item_stats}`" if item_stats else ""
             if kind == "DEAL":
                 discount = abs(pct)
                 tag = f"💸 **CHEAP DEAL ({discount:.0f}% OFF)**"
-                value_text = f"• Listed At: **{cur_str}** (Normal price: ~`{med_str}`)"
+                value_text = f"• Listed At: **{cur_str}** (Normal price: ~`{med_str}`){stats_line}"
             else:
                 tag = f"🔥 **BOUGHT HIGH (+{pct:.0f}%)**"
-                value_text = f"• Sold For: **{cur_str}** (Normal price: ~`{med_str}`)"
+                value_text = f"• Sold For: **{cur_str}** (Normal price: ~`{med_str}`){stats_line}"
 
             embed.add_field(
                 name=f"{tag} — {name}",
@@ -412,10 +966,10 @@ class MarketLiveEngineMixin:
         embed.set_footer(
             text="To turn off or edit alerts: /menu -> Market & Community -> Market Hub -> Deal & Digest Alerts"
         )
-        await self._dispatch_anomaly_dms(embed, [a[1].lower() for a in top_alerts])
+        await self._dispatch_anomaly_dms(embed, [a[1].lower() for a in top_alerts], searchable_texts)
 
     # =========================================================================
-    # 3. AUTOMATED NIGHTLY MARKET DIGEST & OWNER CONTROL PANEL
+    # 4. AUTOMATED NIGHTLY MARKET DIGEST & OWNER CONTROL PANEL
     # =========================================================================
 
     async def build_daily_digest_embed(self) -> Optional[discord.Embed]:
@@ -487,7 +1041,7 @@ class MarketLiveEngineMixin:
 
         embed = discord.Embed(
             title="📊 Nightly Market Digest (24h Report)",
-            description="Automated price movement summary across DMW shops:",
+            description="Automated price movement summary across DMW Consignment Shops:",
             color=discord.Color.blurple(),
             timestamp=now,
         )
@@ -546,6 +1100,7 @@ class MarketLiveEngineMixin:
 
         next_run = self.daily_market_digest.next_iteration
         next_run_str = f"<t:{int(next_run.timestamp())}:R>" if next_run else "Not scheduled"
+        donny_str = f"`{self._donny_bot_id}`" if self._donny_bot_id else "Auto-detecting..."
 
         embed = discord.Embed(
             title="📡 Market Live Engine — Owner Control",
@@ -554,17 +1109,18 @@ class MarketLiveEngineMixin:
         )
         embed.add_field(name="24/7 Gateway Listener", value=gw_status, inline=False)
         embed.add_field(name="Next Auto Digest", value=next_run_str, inline=True)
+        embed.add_field(name="Donny DM Stats Lookup", value=donny_str, inline=True)
         embed.add_field(
             name="Tracked Channels",
             value=f"Open: `{SHOP_OPEN_CHANNEL_ID}`\nSold: `{SHOP_SOLD_CHANNEL_ID}`",
-            inline=True,
+            inline=False,
         )
 
         view = _MarketDigestControlView(self)
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
     # =========================================================================
-    # 4. USER DEAL & DIGEST SUBSCRIPTION ENGINE (OPT-IN / CUSTOM KEYWORDS)
+    # 5. USER DEAL & DIGEST SUBSCRIPTION ENGINE (OPT-IN / CUSTOM KEYWORDS)
     # =========================================================================
 
     async def get_user_deal_prefs(self, user_id: int) -> dict[str, Any]:
@@ -581,10 +1137,17 @@ class MarketLiveEngineMixin:
             "deal_items": [str(x).lower().strip() for x in doc.get("deal_items", []) if x],
         }
 
-    async def _dispatch_anomaly_dms(self, embed: discord.Embed, triggered_item_keys: list[str]):
-        """Send DM alerts to users subscribed to 'all' or matching 'watchlist' keywords."""
+    async def _dispatch_anomaly_dms(
+        self,
+        embed: discord.Embed,
+        triggered_item_keys: list[str],
+        searchable_texts: Optional[list[str]] = None,
+    ):
+        """Send DM alerts to users subscribed to 'all' or matching 'watchlist' item/stat keywords."""
         if not triggered_item_keys:
             return
+
+        texts_to_match = searchable_texts or triggered_item_keys
 
         watchlist_user_ids: set[int] = set()
         sub_cursor = shop_subscriptions_col.find(
@@ -613,7 +1176,7 @@ class MarketLiveEngineMixin:
                     for k in doc.get("deal_items", [])
                     if len(str(k).strip()) >= 3
                 ]
-                matched_kw = any(kw in item_key for kw in keywords for item_key in triggered_item_keys)
+                matched_kw = any(kw in txt for kw in keywords for txt in texts_to_match)
                 if matched_kw or uid in watchlist_user_ids:
                     target_users.append(uid)
 
@@ -671,7 +1234,7 @@ class MarketLiveEngineMixin:
 
 
 # =============================================================================
-# UI VIEWS & MODALS
+# UI VIEWS & MODALS — OWNER DIGEST CONTROL
 # =============================================================================
 
 class _MarketDigestControlView(discord.ui.View):
@@ -714,6 +1277,10 @@ class _MarketDigestControlView(discord.ui.View):
         )
 
 
+# =============================================================================
+# UI VIEWS & MODALS — DEAL & DIGEST PREFERENCES
+# =============================================================================
+
 def _build_deal_prefs_embed(prefs: dict[str, Any]) -> discord.Embed:
     mode = prefs.get("deal_alert_mode", "off")
     digest_on = prefs.get("digest_dm_enabled", False)
@@ -726,10 +1293,10 @@ def _build_deal_prefs_embed(prefs: dict[str, Any]) -> discord.Embed:
     }
 
     embed = discord.Embed(
-        title="🔔 Market Deal & Digest Alert Settings",
+        title="🔔 Market Deal, Digest & Augment Tools",
         description=(
             "Customize how **MyKBot** notifies you via Direct Message (DM) "
-            "when big discounts or market spikes happen:\n\n"
+            "or run a live **Augment Quick Search** across Consignment Shops:\n\n"
             f"**⚡ Live Deal Alerts:** {mode_labels.get(mode, mode_labels['off'])}\n"
             f"**📊 Nightly Digest (21:00 VN):** `{'🟢 ON' if digest_on else '🔴 OFF'}`"
         ),
@@ -740,13 +1307,13 @@ def _build_deal_prefs_embed(prefs: dict[str, Any]) -> discord.Embed:
         formatted = ", ".join(f"`{i.title()}`" for i in items[:15])
         embed.add_field(
             name=f"🎯 Custom Alert Keywords ({len(items)}/15)",
-            value=f"{formatted}\n*(Partial keywords match any variant, e.g., `fanglongmon`)*",
+            value=f"{formatted}\n*(Matches item names OR detailed stats like `attack`, `skill (%)`)*",
             inline=False,
         )
     else:
         embed.add_field(
             name="🎯 Custom Alert Keywords (0/15)",
-            value="No custom keywords set. Click **➕ Add Items** below to track specific items.",
+            value="No custom keywords set. Click **➕ Add Items** below to track specific items or stats.",
             inline=False,
         )
 
@@ -772,11 +1339,11 @@ class MarketAlertSubscribeView(discord.ui.View):
 
 
 class _AddDealKeywordsModal(discord.ui.Modal, title="🎯 Add Market Deal Keywords"):
-    """Modal allowing users to add up to 15 item keywords (comma-separated)."""
+    """Modal allowing users to add up to 15 item or stat keywords (comma-separated)."""
 
     keywords_input = discord.ui.TextInput(
-        label="Item Name(s) — separate by comma",
-        placeholder="e.g., fanglongmon, evoluter, backup disk",
+        label="Item or Stat Keyword(s) — separate by comma",
+        placeholder="e.g., [at] augment, skill (%), attack",
         required=True,
         max_length=200,
     )
@@ -848,7 +1415,7 @@ class _RemoveDealKeywordSelect(discord.ui.Select):
 
 
 class DealAlertPrefsView(discord.ui.View):
-    """Interactive ephemeral panel for managing Market Deal & Nightly Digest DM subscriptions."""
+    """Interactive ephemeral panel for managing Market Deal, Digest, Augment Sniper & Quick Search."""
 
     def __init__(self, cog: MarketLiveEngineMixin, user_id: int, prefs: dict[str, Any]):
         super().__init__(timeout=180)
@@ -914,8 +1481,26 @@ class DealAlertPrefsView(discord.ui.View):
         )
         btn_add.callback = lambda i: i.response.send_modal(_AddDealKeywordsModal(self))
 
+        btn_aug_filters = discord.ui.Button(
+            label="Augment Filters",
+            emoji="🧬",
+            style=discord.ButtonStyle.primary,
+            row=1,
+        )
+        btn_aug_filters.callback = lambda i: self.cog.open_augment_filter_manager(i)
+
+        btn_aug_search = discord.ui.Button(
+            label="Quick Search Aug",
+            emoji="🔍",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        btn_aug_search.callback = lambda i: self.cog.open_augment_quick_search(i)
+
         self.add_item(btn_digest)
         self.add_item(btn_add)
+        self.add_item(btn_aug_filters)
+        self.add_item(btn_aug_search)
 
         if items:
             self.add_item(_RemoveDealKeywordSelect(self, items))
@@ -940,3 +1525,420 @@ class DealAlertPrefsView(discord.ui.View):
         self.prefs["digest_dm_enabled"] = new_val
         self._refresh_components()
         await interaction.response.edit_message(embed=_build_deal_prefs_embed(self.prefs), view=self)
+
+
+# =============================================================================
+# UI VIEWS & MODALS — AUGMENT STAT SNIPER FILTERS (AUTO DM)
+# =============================================================================
+
+def _format_aug_rule_summary(rule: dict[str, Any]) -> str:
+    sets = "/".join(rule.get("sets", [])) or "Any Set"
+    slots = ",".join(str(s) for s in rule.get("slots", [])) or "Any"
+    parts = [f"**[{sets}]** Slot `{slots}`"]
+    if rule.get("min_sub_lines", 0) > 0:
+        parts.append(f"`>={rule['min_sub_lines']}` lines")
+    if rule.get("primary"):
+        parts.append(f"Primary: `{rule['primary']}`")
+    if rule.get("secondaries"):
+        parts.append(f"Sub: `{', '.join(rule['secondaries'])}`")
+    if rule.get("max_price", 0) > 0:
+        parts.append(f"<= `{MarketLiveEngineMixin._format_currency(rule['max_price'])}`")
+    return " | ".join(parts)
+
+
+def _build_aug_filters_embed(rules: list[dict[str, Any]]) -> discord.Embed:
+    embed = discord.Embed(
+        title="🧬 Augment Stat Sniper Filters",
+        description=(
+            "Get an instant DM whenever a Consignment Shop lists an **Augment** "
+            "matching your exact **Set, Slot, Line Count, Primary & Secondary stats**.\n\n"
+            f"**Active Filters:** `{len(rules)}/10`"
+        ),
+        color=discord.Color.purple(),
+    )
+    if rules:
+        lines = [f"`{idx + 1}.` {_format_aug_rule_summary(r)}" for idx, r in enumerate(rules)]
+        embed.add_field(name="📋 Your Saved Filters", value="\n".join(lines)[:1024], inline=False)
+    else:
+        embed.add_field(
+            name="📋 Your Saved Filters",
+            value="No Augment filters yet. Click **➕ New Augment Filter** below to create one!",
+            inline=False,
+        )
+    embed.set_footer(
+        text="Shortcuts: at, hp, sk, cd, de, ds, ht • Duplicate subs supported (e.g. attack, attack)"
+    )
+    return embed
+
+
+class _AugmentStatsModal(discord.ui.Modal, title="🧬 Set Augment Stats & Price"):
+    min_lines_input = discord.ui.TextInput(
+        label="Min Secondary Stat Lines (1-4, optional)",
+        placeholder="e.g. 4 (leave blank for any number of lines)",
+        required=False,
+        max_length=2,
+    )
+    primary_input = discord.ui.TextInput(
+        label="Primary Stat (for Slot 2/4/6 — optional)",
+        placeholder="e.g. attack, max hp, defense, max ds, skill",
+        required=False,
+        max_length=60,
+    )
+    secondary_input = discord.ui.TextInput(
+        label="Secondary Stats (comma-separated, optional)",
+        placeholder="e.g. attack, skill  OR  attack, attack",
+        required=False,
+        max_length=120,
+    )
+    max_price_input = discord.ui.TextInput(
+        label="Max Price (optional — e.g. 50T, 200M)",
+        placeholder="Leave blank for any price",
+        required=False,
+        max_length=30,
+    )
+
+    def __init__(self, builder: "AugmentFilterBuilderView"):
+        super().__init__()
+        self.builder = builder
+
+    async def on_submit(self, interaction: discord.Interaction):
+        raw_lines = self.min_lines_input.value.strip()
+        min_sub_lines = int(raw_lines) if raw_lines.isdigit() else 0
+        primary = self.primary_input.value.strip()
+        secondaries = [s.strip() for s in self.secondary_input.value.split(",") if s.strip()]
+        max_price = parse_price_input(self.max_price_input.value)
+
+        new_rule = {
+            "sets": self.builder.selected_sets,
+            "slots": self.builder.selected_slots,
+            "min_sub_lines": min_sub_lines,
+            "primary": primary,
+            "secondaries": secondaries,
+            "max_price": max_price,
+        }
+        new_rule["label"] = _format_aug_rule_summary(new_rule).replace("*", "").replace("`", "")[:80]
+
+        rules = list(self.builder.manager.rules)
+        if len(rules) >= 10:
+            return await interaction.response.send_message(
+                "❌ Maximum 10 Augment filters reached.", ephemeral=True
+            )
+
+        rules.append(new_rule)
+        await user_slots_col.update_one(
+            {"_id": self.builder.user_id},
+            {"$set": {"augment_filters": rules}},
+            upsert=True,
+        )
+        self.builder.manager.rules = rules
+        self.builder.manager._refresh()
+        await interaction.response.edit_message(
+            embed=_build_aug_filters_embed(rules),
+            view=self.builder.manager,
+        )
+
+
+class AugmentFilterBuilderView(discord.ui.View):
+    """Step 1: Pick Set(s) and Slot(s) via dropdowns, then click Next to enter stats."""
+
+    def __init__(self, manager: "AugmentFilterManagerView", user_id: int):
+        super().__init__(timeout=180)
+        self.manager = manager
+        self.user_id = user_id
+        self.selected_sets: list[str] = []
+        self.selected_slots: list[int] = []
+
+        set_select = discord.ui.Select(
+            placeholder="1️⃣ Select Set(s) (leave untouched = Any Set)",
+            min_values=1,
+            max_values=7,
+            options=[
+                discord.SelectOption(label="AT (Attack)", value="AT"),
+                discord.SelectOption(label="HP (Max HP)", value="HP"),
+                discord.SelectOption(label="SK (Skill)", value="SK"),
+                discord.SelectOption(label="CD (Crit Damage)", value="CD"),
+                discord.SelectOption(label="SS (Skill / Special)", value="SS"),
+                discord.SelectOption(label="DE (Defense)", value="DE"),
+                discord.SelectOption(label="DS (Max DS)", value="DS"),
+            ],
+            row=0,
+        )
+        set_select.callback = self._on_set_change
+        self.add_item(set_select)
+
+        slot_select = discord.ui.Select(
+            placeholder="2️⃣ Select Slot(s) (leave untouched = Any Slot)",
+            min_values=1,
+            max_values=6,
+            options=[discord.SelectOption(label=f"Slot {i}", value=str(i)) for i in range(1, 7)],
+            row=1,
+        )
+        slot_select.callback = self._on_slot_change
+        self.add_item(slot_select)
+
+    async def _on_set_change(self, interaction: discord.Interaction):
+        self.selected_sets = list(interaction.data.get("values", []))
+        await interaction.response.defer()
+
+    async def _on_slot_change(self, interaction: discord.Interaction):
+        self.selected_slots = sorted(int(v) for v in interaction.data.get("values", []))
+        await interaction.response.defer()
+
+    @discord.ui.button(label="Next: Enter Stats & Save ➡️", style=discord.ButtonStyle.success, row=2)
+    async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(_AugmentStatsModal(self))
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, row=2)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(
+            embed=_build_aug_filters_embed(self.manager.rules),
+            view=self.manager,
+        )
+
+
+class _RemoveAugFilterSelect(discord.ui.Select):
+    def __init__(self, manager: "AugmentFilterManagerView", rules: list[dict[str, Any]]):
+        self.manager = manager
+        options = [
+            discord.SelectOption(
+                label=f"#{i + 1}: {r.get('label', 'Filter')[:90]}",
+                value=str(i),
+                emoji="🗑️",
+            )
+            for i, r in enumerate(rules[:10])
+        ]
+        super().__init__(placeholder="🗑️ Select a filter to delete...", options=options, row=1)
+
+    async def callback(self, interaction: discord.Interaction):
+        idx = int(self.values[0])
+        updated = [r for i, r in enumerate(self.manager.rules) if i != idx]
+        await user_slots_col.update_one(
+            {"_id": self.manager.user_id},
+            {"$set": {"augment_filters": updated}},
+            upsert=True,
+        )
+        self.manager.rules = updated
+        self.manager._refresh()
+        await interaction.response.edit_message(
+            embed=_build_aug_filters_embed(updated),
+            view=self.manager,
+        )
+
+
+class AugmentFilterManagerView(discord.ui.View):
+    def __init__(self, cog: MarketLiveEngineMixin, user_id: int, rules: list[dict[str, Any]]):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+        self.rules = rules
+        self._refresh()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("⛔ This panel belongs to another user.", ephemeral=True)
+            return False
+        return True
+
+    def _refresh(self):
+        self.clear_items()
+        btn_new = discord.ui.Button(
+            label="New Augment Filter",
+            emoji="➕",
+            style=discord.ButtonStyle.success,
+            disabled=(len(self.rules) >= 10),
+            row=0,
+        )
+        btn_new.callback = self._open_builder
+        self.add_item(btn_new)
+
+        btn_search = discord.ui.Button(
+            label="Quick Search Now",
+            emoji="🔍",
+            style=discord.ButtonStyle.primary,
+            row=0,
+        )
+        btn_search.callback = lambda i: self.cog.open_augment_quick_search(i)
+        self.add_item(btn_search)
+
+        if self.rules:
+            self.add_item(_RemoveAugFilterSelect(self, self.rules))
+
+    async def _open_builder(self, interaction: discord.Interaction):
+        embed = discord.Embed(
+            title="🧬 Create New Augment Filter",
+            description=(
+                "1. Pick **Set(s)** (e.g. `AT`, `CD`) — optional.\n"
+                "2. Pick **Slot(s)** (e.g. `Slot 2`, `Slot 4`, `Slot 6`) — optional.\n"
+                "3. Click **Next** to enter **Min Lines**, **Primary Stat**, **Secondary Stats**, and **Max Price**."
+            ),
+            color=discord.Color.purple(),
+        )
+        await interaction.response.edit_message(
+            embed=embed,
+            view=AugmentFilterBuilderView(self, self.user_id),
+        )
+
+
+# =============================================================================
+# UI VIEWS & MODALS — ON-DEMAND QUICK AUGMENT SEARCH
+# =============================================================================
+
+class _AugmentQuickSearchModal(discord.ui.Modal, title="🔍 Quick Augment Search Filters"):
+    min_lines_input = discord.ui.TextInput(
+        label="Min Secondary Stat Lines (1-4, optional)",
+        placeholder="e.g. 4 (leave blank for any number of lines)",
+        required=False,
+        max_length=2,
+    )
+    primary_input = discord.ui.TextInput(
+        label="Primary Stat (Slot 2/4/6 — optional)",
+        placeholder="e.g. attack, max hp, defense, max ds",
+        required=False,
+        max_length=60,
+    )
+    secondary_input = discord.ui.TextInput(
+        label="Required Secondary Stats (comma-separated)",
+        placeholder="e.g. attack, skill  OR  attack, attack",
+        required=False,
+        max_length=120,
+    )
+    max_price_input = discord.ui.TextInput(
+        label="Max Price (optional — e.g. 50T, 200M)",
+        placeholder="Leave blank for any price",
+        required=False,
+        max_length=30,
+    )
+
+    def __init__(self, search_view: "AugmentQuickSearchView"):
+        super().__init__()
+        self.search_view = search_view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        raw_lines = self.min_lines_input.value.strip()
+        min_sub_lines = int(raw_lines) if raw_lines.isdigit() else 0
+        primary = self.primary_input.value.strip()
+        secondaries = [s.strip() for s in self.secondary_input.value.split(",") if s.strip()]
+        max_price = parse_price_input(self.max_price_input.value)
+
+        rule = {
+            "sets": self.search_view.selected_sets,
+            "slots": self.search_view.selected_slots,
+            "min_sub_lines": min_sub_lines,
+            "primary": primary,
+            "secondaries": secondaries,
+            "max_price": max_price,
+        }
+
+        matches, source_label = await self.search_view.cog.search_augments_live(rule)
+        criteria_text = _format_aug_rule_summary(rule)
+
+        if not matches:
+            embed = discord.Embed(
+                title="🔍 Quick Augment Search — No Matches",
+                description=(
+                    f"**Filter:** {criteria_text}\n"
+                    f"**Source:** `{source_label}`\n\n"
+                    "No currently listed Augments matched your criteria. "
+                    "Tip: Save this as an **Augment Filter** to get an automatic DM when one appears!"
+                ),
+                color=discord.Color.orange(),
+                timestamp=datetime.now(timezone.utc),
+            )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        embed = discord.Embed(
+            title=f"🔍 Quick Augment Search — {len(matches)} Match(es) Found",
+            description=f"**Filter:** {criteria_text}\n**Source:** `{source_label}` *(Sorted cheapest first)*",
+            color=discord.Color.teal(),
+            timestamp=datetime.now(timezone.utc),
+        )
+
+        for idx, m in enumerate(matches[:8], start=1):
+            aug = m["aug"]
+            cost_str = MarketLiveEngineMixin._format_currency(m["cost"])
+            prim_text = aug["primary"] or "N/A"
+            sec_text = " • ".join(aug["secondaries"]) if aug["secondaries"] else "None"
+            embed.add_field(
+                name=f"#{idx} {m['item_name']} — **{cost_str}**",
+                value=(
+                    f"• **Primary:** `{prim_text}`\n"
+                    f"• **Sub ({len(aug['secondaries'])}):** `{sec_text}`\n"
+                    f"• **Shop:** `{m['shop_name']}` • Seller: `{m['owner']}` • `{m['map']}`"
+                ),
+                inline=False,
+            )
+
+        cheapest_shop = matches[0].get("shop_name", "")
+        if cheapest_shop:
+            embed.add_field(
+                name="⌨️ Quick Copy (Cheapest Match)",
+                value=f"```/shop {cheapest_shop}```",
+                inline=False,
+            )
+
+        if len(matches) > 8:
+            embed.set_footer(text=f"Showing top 8 cheapest out of {len(matches)} matching listings.")
+        else:
+            embed.set_footer(text="Shortcuts supported: at, hp, sk, cd, de, ds, ht")
+
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+class AugmentQuickSearchView(discord.ui.View):
+    """Interactive On-Demand Quick Augment Search builder."""
+
+    def __init__(self, cog: MarketLiveEngineMixin, user_id: int):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+        self.selected_sets: list[str] = []
+        self.selected_slots: list[int] = []
+
+        set_select = discord.ui.Select(
+            placeholder="1️⃣ Select Set(s) (up to 3 — leave untouched = Any Set)",
+            min_values=1,
+            max_values=3,
+            options=[
+                discord.SelectOption(label="AT (Attack)", value="AT"),
+                discord.SelectOption(label="HP (Max HP)", value="HP"),
+                discord.SelectOption(label="SK (Skill)", value="SK"),
+                discord.SelectOption(label="CD (Crit Damage)", value="CD"),
+                discord.SelectOption(label="SS (Skill / Special)", value="SS"),
+                discord.SelectOption(label="DE (Defense)", value="DE"),
+                discord.SelectOption(label="DS (Max DS)", value="DS"),
+            ],
+            row=0,
+        )
+        set_select.callback = self._on_set_change
+        self.add_item(set_select)
+
+        slot_select = discord.ui.Select(
+            placeholder="2️⃣ Select Slot(s) (leave untouched = Any Slot)",
+            min_values=1,
+            max_values=6,
+            options=[discord.SelectOption(label=f"Slot {i}", value=str(i)) for i in range(1, 7)],
+            row=1,
+        )
+        slot_select.callback = self._on_slot_change
+        self.add_item(slot_select)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("⛔ This panel belongs to another user.", ephemeral=True)
+            return False
+        return True
+
+    async def _on_set_change(self, interaction: discord.Interaction):
+        self.selected_sets = list(interaction.data.get("values", []))
+        await interaction.response.defer()
+
+    async def _on_slot_change(self, interaction: discord.Interaction):
+        self.selected_slots = sorted(int(v) for v in interaction.data.get("values", []))
+        await interaction.response.defer()
+
+    @discord.ui.button(label="Next: Enter Stats & Search 🔍", style=discord.ButtonStyle.success, row=2)
+    async def search_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(_AugmentQuickSearchModal(self))
