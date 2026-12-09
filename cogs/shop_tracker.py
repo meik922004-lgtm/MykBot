@@ -197,7 +197,6 @@ class CentralHubView(discord.ui.View):
         self.user_id = user_id
         self.alerts_enabled = alerts_enabled
 
-        # Row 0: Core Watchlist & Analytics
         self.toggle_btn = discord.ui.Button(
             label="🔔 Alerts: ON" if alerts_enabled else "🔕 Alerts: OFF",
             style=discord.ButtonStyle.success if alerts_enabled else discord.ButtonStyle.danger,
@@ -214,7 +213,6 @@ class CentralHubView(discord.ui.View):
         self.chart_btn.callback = self.price_chart
         self.add_item(self.chart_btn)
 
-        # Row 1: Deal Alerts, Augment Sniper Filters & Quick Search
         self.deal_prefs_btn = discord.ui.Button(
             label="📰 Deal & Digest Alerts",
             style=discord.ButtonStyle.secondary,
@@ -222,22 +220,6 @@ class CentralHubView(discord.ui.View):
         )
         self.deal_prefs_btn.callback = self.deal_prefs
         self.add_item(self.deal_prefs_btn)
-
-        self.aug_filters_btn = discord.ui.Button(
-            label="🧬 Augment Filters",
-            style=discord.ButtonStyle.primary,
-            row=1,
-        )
-        self.aug_filters_btn.callback = self.aug_filters
-        self.add_item(self.aug_filters_btn)
-
-        self.aug_search_btn = discord.ui.Button(
-            label="🔍 Quick Search Aug",
-            style=discord.ButtonStyle.success,
-            row=1,
-        )
-        self.aug_search_btn.callback = self.aug_search
-        self.add_item(self.aug_search_btn)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.user_id:
@@ -297,12 +279,6 @@ class CentralHubView(discord.ui.View):
 
     async def deal_prefs(self, interaction: discord.Interaction):
         await self.cog.open_deal_alert_preferences(interaction)
-
-    async def aug_filters(self, interaction: discord.Interaction):
-        await self.cog.open_augment_filter_manager(interaction)
-
-    async def aug_search(self, interaction: discord.Interaction):
-        await self.cog.open_augment_quick_search(interaction)
 
 
 # ==========================================
@@ -426,24 +402,22 @@ class ShopTracker(MarketLiveEngineMixin, commands.Cog):
         user_doc = await user_slots_col.find_one({"_id": interaction.user.id})
         alerts_enabled = user_doc.get("alerts_enabled", True) if user_doc else True
         max_slots = user_doc.get("max_slots", 10) if user_doc else 10
-        aug_filter_count = len(user_doc.get("augment_filters", [])) if user_doc else 0
         tracked_items = await self.get_user_items(interaction.user.id)
 
         embed = discord.Embed(
             title="🎯 MyK Central Market Hub",
             description=(
                 "Your personal market tracking dashboard. "
-                "Manage your watchlist, Augment stat filters, live Augment search, and 30-day price charts.\n"
+                "Manage your watchlist, deal alerts, and 30-day price charts.\n"
                 "⚠️ *Note: Tracks **Consignment Shops** only (DigiMarket items are hidden from Discord by DMW).*\n\n"
-                f"**📦 Watchlist Slots:** `{len(tracked_items)}/{max_slots}`\n"
-                f"**🧬 Augment Filters:** `{aug_filter_count}/10`\n"
+                f"**📦 Tracking Slots:** `{len(tracked_items)}/{max_slots}`\n"
                 f"**🔔 Watchlist DM Alerts:** `{'🟢 ON' if alerts_enabled else '🔴 OFF'}`"
             ),
             color=discord.Color.gold(),
         )
         if self.bot.user and self.bot.user.display_avatar:
             embed.set_thumbnail(url=self.bot.user.display_avatar.url)
-        embed.set_footer(text="MyKBot • Real-Time Market & Augment Tracker")
+        embed.set_footer(text="MyKBot • Real-Time Market Tracker")
 
         view = CentralHubView(self, interaction.user.id, alerts_enabled)
         await interaction.followup.send(embed=embed, view=view, ephemeral=ephemeral)
@@ -452,9 +426,9 @@ class ShopTracker(MarketLiveEngineMixin, commands.Cog):
         """Open the Owner modal to allocate watchlist slots to a user."""
         await interaction.response.send_modal(GrantSlotModal(self))
 
-    # --- UNIFIED MARKET FEED PIPELINE (24/7 GATEWAY + BRIDGE FALLBACK) ---
+    # --- UNIFIED MARKET FEED PIPELINE (24/7 PASSIVE GATEWAY + BRIDGE FALLBACK) ---
     async def process_live_shop_payload(self, shop_data: dict):
-        """Process shop payloads from both the 24/7 Gateway listener and bridge JSON files."""
+        """Process shop payloads from both the 24/7 passive Gateway listener and bridge JSON files."""
         items_in_shop = shop_data.get("items", [])
         if not items_in_shop:
             return
@@ -466,20 +440,13 @@ class ShopTracker(MarketLiveEngineMixin, commands.Cog):
 
         await market_history_col.insert_one(shop_data)
 
-        update_type = shop_data.get("type")
-
-        # Trigger real-time Augment Stat Sniper filters on newly opened shops
-        if update_type == "open":
-            try:
-                await self.check_augment_filters(shop_data)
-            except Exception as exc:
-                print(f"[MarketLive] Augment filter check error: {exc}")
-
         # Trigger real-time Cheap Deal (open) / Price Spike (sold) alerts safely
         try:
             await self.check_market_anomalies(shop_data)
         except Exception as exc:
             print(f"[MarketLive] Anomaly check error: {exc}")
+
+        update_type = shop_data.get("type")
 
         # 1. Mark previously alerted items as SOLD OUT
         if update_type == "sold":
@@ -532,7 +499,6 @@ class ShopTracker(MarketLiveEngineMixin, commands.Cog):
             name_lower = item["item_name"]
             cost = item["cost"]
             quantity = item.get("quantity", "Unknown")
-            stats_str = str(item.get("stats", "")).strip()
             subscribers = active_subs.get(name_lower, [])
 
             for sub in subscribers:
@@ -548,8 +514,6 @@ class ShopTracker(MarketLiveEngineMixin, commands.Cog):
                 embed.add_field(name="📦 Item", value=f"**{name_lower.title()}**", inline=True)
                 embed.add_field(name="💰 Price", value=f"**{self._format_currency(cost)}** ea", inline=True)
                 embed.add_field(name="⚖️ Stock", value=f"`{quantity:,}`" if isinstance(quantity, int) else f"`{quantity}`", inline=True)
-                if stats_str:
-                    embed.add_field(name="📊 Stats", value=f"`{stats_str}`", inline=False)
                 embed.add_field(name="🏪 Location", value=f"Map: `{map_name}`\nShop: `{shop_name}`\nOwner: `{owner}`", inline=False)
                 embed.add_field(name="⌨️ Quick Copy", value=f"```/shop {shop_name}```", inline=False)
 
