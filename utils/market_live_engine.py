@@ -29,8 +29,8 @@ DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
 DISCORD_API_BASE = "https://discord.com/api/v10"
 SHOP_OPEN_CHANNEL_ID = int(os.getenv("DMW_SHOP_OPEN_CHANNEL_ID", "1371914477070712900"))
 SHOP_SOLD_CHANNEL_ID = int(os.getenv("DMW_SHOP_SOLD_CHANNEL_ID", "1468567492267081789"))
-DONNY_BOT_ID = int(os.getenv("DMW_DONNY_BOT_ID", "0"))  # Auto-detected from openshop author if 0
-
+DONNY_BOT_ID = int(os.getenv("DMW_DONNY_BOT_ID", "0"))
+DONNY_DM_CHANNEL_ID = int(os.getenv("DMW_DONNY_DM_CHANNEL_ID", "0"))
 # Anomaly detection & RAM-safe cache limits (Render Free tier)
 WHALE_SPIKE_RATIO = 1.35          # +35% sold price above 7-day normal price
 DUMP_DROP_RATIO = 0.70            # -30% listing price below 7-day normal price
@@ -341,6 +341,7 @@ class MarketLiveEngineMixin:
         self._storeitem_first_msg_event: Optional[asyncio.Event] = None
         self._storeitem_lock = asyncio.Lock()
         self._last_storeitem_query_ts: float = 0.0
+        self._donny_dm_channel_id: Optional[int] = DONNY_DM_CHANNEL_ID or None
 
     def _start_market_live_engine(self):
         if not self.daily_market_digest.is_running():
@@ -461,10 +462,17 @@ class MarketLiveEngineMixin:
                             elif op == 0:  # Dispatch
                                 if event_type == "READY":
                                     user = data.get("user", {})
+                                    if not self._donny_dm_channel_id and self._donny_bot_id:
+                                        for ch in data.get("private_channels", []):
+                                            recipients = ch.get("recipients", [])
+                                            if any(str(r.get("id")) == str(self._donny_bot_id) for r in recipients):
+                                                self._donny_dm_channel_id = int(ch["id"])
+                                                logger.warning("[MarketLive] Found existing Donny DM channel: %s", self._donny_dm_channel_id)
+                                                break
                                     logger.info(
                                         "[MarketLive] Gateway READY as %s",
                                         user.get("username", "unknown"),
-                                    )
+    )
                                 elif event_type == "MESSAGE_CREATE":
                                     asyncio.create_task(self._on_gateway_message(data))
 
