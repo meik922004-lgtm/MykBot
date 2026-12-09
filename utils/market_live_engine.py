@@ -491,7 +491,7 @@ class MarketLiveEngineMixin:
         if channel_id in (SHOP_OPEN_CHANNEL_ID, SHOP_SOLD_CHANNEL_ID) and author.get("bot") and author_id:
             if self._donny_bot_id == 0:
                 self._donny_bot_id = author_id
-                logger.info("[MarketLive] Auto-detected Donny Bot ID: %s", author_id)
+                logger.warning("[MarketLive] Auto-detected Donny Bot ID: %s", author_id)
 
         # Capture Donny's DM response (supports multi-message replies)
         if (
@@ -499,7 +499,10 @@ class MarketLiveEngineMixin:
             and channel_id == self._donny_dm_channel_id
             and author_id == self._donny_bot_id
         ):
-            parsed_rows = parse_donny_storeitem_table(data.get("content", ""))
+            raw_content = data.get("content", "")
+            parsed_rows = parse_donny_storeitem_table(raw_content)
+            if not parsed_rows and raw_content:
+                logger.warning("[MarketLive] Unparsed Donny DM reply: %s", raw_content[:180].replace("\n", " "))
             if parsed_rows and self._active_storeitem_buffer is not None:
                 self._active_storeitem_buffer.extend(parsed_rows)
                 if self._storeitem_first_msg_event and not self._storeitem_first_msg_event.is_set():
@@ -542,14 +545,50 @@ class MarketLiveEngineMixin:
                     body = await resp.json()
                     self._donny_dm_channel_id = int(body["id"])
                     return self._donny_dm_channel_id
+                logger.warning("[MarketLive] Open Donny DM HTTP %s: %s", resp.status, (await resp.text())[:150])
         except Exception as exc:
             logger.warning("[MarketLive] Failed to open DM channel with Donny: %s", exc)
         return None
 
+    async def _fetch_donny_dm_history_fallback(
+        self,
+        session: aiohttp.ClientSession,
+        headers: dict[str, str],
+        dm_channel_id: int,
+        sent_msg_id: str,
+    ) -> list[dict[str, Any]]:
+        """REST fallback: read Donny's messages posted after `sent_msg_id` in DM."""
+        try:
+            async with session.get(
+                f"{DISCORD_API_BASE}/channels/{dm_channel_id}/messages?after={sent_msg_id}&limit=6",
+                headers=headers,
+                timeout=10,
+            ) as resp:
+                if resp.status != 200:
+                    return []
+                messages = await resp.json()
+                rows: list[dict[str, Any]] = []
+                # Discord returns newest first; iterate oldest first
+                for msg in reversed(messages):
+                    author = msg.get("author", {})
+                    if str(author.get("id", "")) == str(self._donny_bot_id):
+                        content = msg.get("content", "")
+                        parsed = parse_donny_storeitem_table(content)
+                        if not parsed and content:
+                            logger.warning(
+                                "[MarketLive] Donny DM REST text (unparsed): %s",
+                                content[:180].replace("\n", " "),
+                            )
+                        rows.extend(parsed)
+                return rows
+        except Exception as exc:
+            logger.warning("[MarketLive] REST fallback reading Donny DM failed: %s", exc)
+            return []
+
     async def _query_donny_storeitem(self, keyword: str, force_refresh: bool = False) -> list[dict[str, Any]]:
         """
         Send `.storeitem <keyword>` to Donny via DM (cached & rate-limited),
-        collect multi-part replies, and return parsed rows.
+        collect multi-part replies via Gateway with REST fallback, and return parsed rows.
         """
         kw_key = keyword.strip().lower()
         now = time.monotonic()
@@ -579,6 +618,7 @@ class MarketLiveEngineMixin:
 
                 self._active_storeitem_buffer = []
                 self._storeitem_first_msg_event = asyncio.Event()
+                sent_msg_id: Optional[str] = None
 
                 try:
                     headers = {"Authorization": token, "Content-Type": "application/json"}
@@ -590,19 +630,29 @@ class MarketLiveEngineMixin:
                     ) as resp:
                         self._last_storeitem_query_ts = time.monotonic()
                         if resp.status not in (200, 201):
-                            logger.warning("[MarketLive] Donny DM send failed: HTTP %s", resp.status)
+                            err_txt = (await resp.text())[:150]
+                            logger.warning("[MarketLive] Donny DM send failed HTTP %s: %s", resp.status, err_txt)
                             return []
+                        sent_body = await resp.json()
+                        sent_msg_id = str(sent_body.get("id", ""))
 
-                    await asyncio.wait_for(self._storeitem_first_msg_event.wait(), timeout=6.0)
-                    # Wait briefly to capture continuation messages from Donny
-                    await asyncio.sleep(STOREITEM_MULTI_MSG_WINDOW)
+                    try:
+                        await asyncio.wait_for(self._storeitem_first_msg_event.wait(), timeout=4.0)
+                        await asyncio.sleep(STOREITEM_MULTI_MSG_WINDOW)
+                        rows = list(self._active_storeitem_buffer)
+                    except asyncio.TimeoutError:
+                        # Gateway didn't receive DM event in time; fetch via REST directly
+                        rows = []
+                        if sent_msg_id:
+                            rows = await self._fetch_donny_dm_history_fallback(
+                                session, headers, dm_channel_id, sent_msg_id
+                            )
+                        if not rows:
+                            logger.warning("[MarketLive] Donny DM timed out / empty for '%s'", kw_key)
 
-                    rows = list(self._active_storeitem_buffer)
-                    self._storeitem_cache[kw_key] = (time.monotonic(), rows)
+                    if rows:
+                        self._storeitem_cache[kw_key] = (time.monotonic(), rows)
                     return rows
-                except asyncio.TimeoutError:
-                    logger.warning("[MarketLive] Timed out waiting for Donny DM reply for '%s'", kw_key)
-                    return []
                 except Exception as exc:
                     logger.warning("[MarketLive] Error querying Donny DM: %s", exc)
                     return []
@@ -628,7 +678,7 @@ class MarketLiveEngineMixin:
         fetched_rows: list[dict[str, Any]] = []
         for kw in list(keywords_needed)[:3]:
             rows = await self._query_donny_storeitem(kw, force_refresh=True)
-            logger.info("[MarketLive] Donny DM lookup '%s' -> %d row(s)", kw, len(rows))
+            logger.warning("[MarketLive] Donny DM lookup '%s' -> %d row(s)", kw, len(rows))
             fetched_rows.extend(rows)
 
         if not fetched_rows:
@@ -654,7 +704,7 @@ class MarketLiveEngineMixin:
                 same_item = row["item_name"].lower() == item_base and row["cost"] == item_cost
                 if same_shop and same_item:
                     item["stats"] = row["stats"]
-                    logger.info("[MarketLive] Matched stats for %s: %s", item_base, row["stats"])
+                    logger.warning("[MarketLive] Matched stats for %s: %s", item_base, row["stats"])
                     break
 
     async def process_live_shop_payload(self, shop_data: dict[str, Any]):
@@ -1602,20 +1652,21 @@ def _build_aug_filters_embed(rules: list[dict[str, Any]]) -> discord.Embed:
 
 
 class _AugmentStatsModal(discord.ui.Modal, title="🧬 Set Augment Stats & Price"):
+    # Note: Discord requires every TextInput label to be <= 45 characters!
     min_lines_input = discord.ui.TextInput(
-        label="Min Secondary Stat Lines (1-4, optional)",
+        label="Min Secondary Lines (1-4, optional)",
         placeholder="e.g. 4 (leave blank for any number of lines)",
         required=False,
         max_length=2,
     )
     primary_input = discord.ui.TextInput(
-        label="Primary Stat (Slot 2/4/6 or 'none' — optional)",
+        label="Primary Stat (Slot 2/4/6 or 'none')",
         placeholder="e.g. attack, max hp, defense, max ds, none",
         required=False,
         max_length=60,
     )
     secondary_input = discord.ui.TextInput(
-        label="Secondary Stats (comma-separated, optional)",
+        label="Secondary Stats (comma-separated)",
         placeholder="e.g. attack, skill  OR  fire, wood  OR  ele, ele",
         required=False,
         max_length=120,
@@ -1814,20 +1865,21 @@ class AugmentFilterManagerView(discord.ui.View):
 # =============================================================================
 
 class _AugmentQuickSearchModal(discord.ui.Modal, title="🔍 Quick Augment Search Filters"):
+    # Note: Discord requires every TextInput label to be <= 45 characters!
     min_lines_input = discord.ui.TextInput(
-        label="Min Secondary Stat Lines (1-4, optional)",
+        label="Min Secondary Lines (1-4, optional)",
         placeholder="e.g. 4 (leave blank for any number of lines)",
         required=False,
         max_length=2,
     )
     primary_input = discord.ui.TextInput(
-        label="Primary Stat (Slot 2/4/6 or 'none' — optional)",
+        label="Primary Stat (Slot 2/4/6 or 'none')",
         placeholder="e.g. attack, max hp, defense, max ds, none",
         required=False,
         max_length=60,
     )
     secondary_input = discord.ui.TextInput(
-        label="Required Secondary Stats (comma-separated)",
+        label="Secondary Stats (comma-separated)",
         placeholder="e.g. attack, skill  OR  fire, wood  OR  ele, ele",
         required=False,
         max_length=120,
