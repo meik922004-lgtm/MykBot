@@ -52,7 +52,7 @@ def parse_user_time(time_str: str) -> Optional[tuple[int, int]]:
 
 
 class QuickTimeModal(discord.ui.Modal, title="🕒 Set a Local Time"):
-    """Simple form so users don't have to retype /time."""
+    """Popup form opened directly by /time or the Set Another Time button."""
 
     time_input = discord.ui.TextInput(
         label="Time (e.g., 21:30, 9:30pm, 8am)",
@@ -66,17 +66,25 @@ class QuickTimeModal(discord.ui.Modal, title="🕒 Set a Local Time"):
         required=False,
         max_length=80,
     )
+    ping_input = discord.ui.TextInput(
+        label="Ping @RKDX addict 5m before? (yes/no)",
+        placeholder="Leave blank for No, or type 'yes'",
+        required=False,
+        max_length=5,
+    )
 
     def __init__(self, cog: "TimezoneConverterCog"):
         super().__init__()
         self.cog = cog
 
     async def on_submit(self, interaction: discord.Interaction):
+        ping_text = self.ping_input.value.strip().lower()
+        ping_rkdx = ping_text in ("yes", "y", "true", "1", "co", "có")
         await self.cog.handle_time_request(
             interaction=interaction,
             time_input=self.time_input.value.strip(),
             note=self.note_input.value.strip() or None,
-            ping_rkdx=False,
+            ping_rkdx=ping_rkdx,
         )
 
 
@@ -279,7 +287,7 @@ class TimezoneConverterCog(commands.Cog):
         if ping_rkdx:
             if not interaction.guild or not interaction.channel:
                 return await interaction.response.send_message(
-                    "⚠️ `ping_rkdx` can only be used inside a server channel.",
+                    "⚠️ Ping option can only be used inside a server channel.",
                     ephemeral=True,
                 )
 
@@ -347,26 +355,10 @@ class TimezoneConverterCog(commands.Cog):
 
     @app_commands.command(
         name="time",
-        description="Post a time that automatically converts to everyone's local timezone.",
+        description="Open a form to post a time converted to everyone's local timezone.",
     )
-    @app_commands.describe(
-        time_input="Enter time in HH:MM (24h) or AM/PM format (e.g., 21:30, 9:30pm, 8am).",
-        note="Optional label for the event or party (e.g., Holy Beast Run).",
-        ping_rkdx="Ping @RKDX addict 5 minutes before this time (default: False).",
-    )
-    async def time_cmd(
-        self,
-        interaction: discord.Interaction,
-        time_input: str,
-        note: Optional[str] = None,
-        ping_rkdx: bool = False,
-    ):
-        await self.handle_time_request(
-            interaction=interaction,
-            time_input=time_input,
-            note=note,
-            ping_rkdx=ping_rkdx,
-        )
+    async def time_cmd(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(QuickTimeModal(self))
 
 
 async def setup(bot: commands.Bot):
