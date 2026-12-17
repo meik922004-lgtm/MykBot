@@ -1,12 +1,21 @@
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
-from Database import players_col
+from Database import db, players_col
+
+logger = logging.getLogger("MyKBot.Timezone")
+
+TARGET_PING_ROLE_NAME = "RKDX addict"
+REMIND_BEFORE_MINUTES = 5
+MAX_LATE_GRACE_MINUTES = 10  # Quá giờ hẹn 10 phút thì bỏ qua, không ping muộn
+
+time_reminders_col = db["time_reminders"]
 
 TIME_PATTERN = re.compile(
     r"^\s*(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)?\s*$",
@@ -43,10 +52,139 @@ def parse_user_time(time_str: str) -> Optional[tuple[int, int]]:
 
 
 class TimezoneConverterCog(commands.Cog):
-    """Display a user-inputted time using Discord's dynamic local timestamps."""
+    """Display a user-inputted time using Discord's dynamic local timestamps and schedule 5-min alerts."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+
+    async def cog_load(self):
+        try:
+            await time_reminders_col.create_index("expire_at", expireAfterSeconds=0)
+        except Exception as exc:
+            logger.warning("[Timezone] Could not ensure TTL index: %s", exc)
+
+        if not self.check_time_reminders.is_running():
+            self.check_time_reminders.start()
+
+    async def cog_unload(self):
+        if self.check_time_reminders.is_running():
+            self.check_time_reminders.cancel()
+
+    async def _resolve_channel(self, channel_id: int) -> Optional[discord.abc.Messageable]:
+        """Get channel from cache or fetch from Discord API (supports TextChannel & Thread)."""
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(channel_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+                logger.warning("[Timezone] Cannot resolve channel %s: %s", channel_id, exc)
+                return None
+
+        if isinstance(channel, (discord.TextChannel, discord.Thread)):
+            return channel
+        return None
+
+    @tasks.loop(seconds=30)
+    async def check_time_reminders(self):
+        """Check MongoDB every 30s and send pending 5-minute warning pings safely."""
+        now_utc = datetime.now(timezone.utc)
+        now_unix = int(now_utc.timestamp())
+
+        while True:
+            # Atomic claim to prevent duplicate pings if loop overlaps
+            doc = await time_reminders_col.find_one_and_update(
+                {"sent": False, "remind_at": {"$lte": now_utc}},
+                {"$set": {"sent": True, "processing_at": now_utc}},
+            )
+            if not doc:
+                break
+
+            unix_ts = int(doc["target_unix"])
+            # Bỏ qua nếu bot bị offline quá lâu và sự kiện đã qua hơn 10 phút
+            if now_unix > unix_ts + (MAX_LATE_GRACE_MINUTES * 60):
+                logger.warning(
+                    "[Timezone] Skipping expired reminder %s (target_unix=%s, now=%s)",
+                    doc["_id"],
+                    unix_ts,
+                    now_unix,
+                )
+                await time_reminders_col.update_one(
+                    {"_id": doc["_id"]}, {"$set": {"status": "expired"}}
+                )
+                continue
+
+            channel = await self._resolve_channel(int(doc["channel_id"]))
+            if channel is None:
+                await time_reminders_col.update_one(
+                    {"_id": doc["_id"]}, {"$set": {"status": "channel_missing"}}
+                )
+                continue
+
+            guild = channel.guild
+            role = guild.get_role(int(doc["role_id"])) if guild and doc.get("role_id") else None
+            if role is None and guild:
+                role = discord.utils.find(
+                    lambda r: r.name.lower() == TARGET_PING_ROLE_NAME.lower(),
+                    guild.roles,
+                )
+
+            note = doc.get("note")
+            caller_ign = doc.get("caller_ign", "Someone")
+            label = f"**{note}**" if note else "the scheduled time"
+            mention = role.mention if role else f"@{TARGET_PING_ROLE_NAME}"
+            allowed = (
+                discord.AllowedMentions(roles=[role])
+                if role
+                else discord.AllowedMentions.none()
+            )
+
+            embed = discord.Embed(
+                title="⏰ 5-Minute Reminder!" if now_unix < unix_ts else "⏰ Starting Now!",
+                description=(
+                    f"# <t:{unix_ts}:t>\n"
+                    f"Get ready! {label} starts <t:{unix_ts}:R>."
+                ),
+                color=discord.Color.orange(),
+            )
+            embed.set_footer(text=f"Scheduled by {caller_ign}")
+
+            try:
+                await channel.send(
+                    content=mention,
+                    embed=embed,
+                    allowed_mentions=allowed,
+                )
+                await time_reminders_col.update_one(
+                    {"_id": doc["_id"]}, {"$set": {"status": "sent"}}
+                )
+            except discord.Forbidden:
+                logger.warning(
+                    "[Timezone] Forbidden: missing Send Messages permission in channel %s",
+                    doc["channel_id"],
+                )
+                await time_reminders_col.update_one(
+                    {"_id": doc["_id"]}, {"$set": {"status": "forbidden"}}
+                )
+            except discord.HTTPException as exc:
+                logger.warning(
+                    "[Timezone] HTTP error sending reminder %s (will retry once if not expired): %s",
+                    doc["_id"],
+                    exc,
+                )
+                retry_count = int(doc.get("retry_count", 0))
+                if retry_count < 2:
+                    await time_reminders_col.update_one(
+                        {"_id": doc["_id"]},
+                        {"$set": {"sent": False, "retry_count": retry_count + 1}},
+                    )
+                else:
+                    await time_reminders_col.update_one(
+                        {"_id": doc["_id"]}, {"$set": {"status": "failed_http"}}
+                    )
+
+    @check_time_reminders.before_loop
+    async def _before_check_reminders(self):
+        await self.bot.wait_until_ready()
 
     @app_commands.command(
         name="time",
@@ -55,12 +193,14 @@ class TimezoneConverterCog(commands.Cog):
     @app_commands.describe(
         time_input="Enter time in HH:MM (24h) or AM/PM format (e.g., 21:30, 9:30pm, 8am).",
         note="Optional label for the event or party (e.g., Holy Beast Run).",
+        ping_rkdx="Ping @RKDX addict 5 minutes before this time (default: False).",
     )
     async def time_cmd(
         self,
         interaction: discord.Interaction,
         time_input: str,
         note: Optional[str] = None,
+        ping_rkdx: bool = False,
     ):
         parsed = parse_user_time(time_input)
         if not parsed:
@@ -89,17 +229,81 @@ class TimezoneConverterCog(commands.Cog):
         caller_tz = timezone(timedelta(hours=caller_offset))
         now_local = datetime.now(caller_tz)
         target_local = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+        rolled_to_tomorrow = False
+        if ping_rkdx and target_local <= now_local:
+            target_local += timedelta(days=1)
+            rolled_to_tomorrow = True
+
         target_utc = target_local.astimezone(timezone.utc)
+        now_utc = datetime.now(timezone.utc)
         unix_ts = int(target_utc.timestamp())
 
         title = f"🕒 {note}" if note else "🕒 Local Time"
+        day_hint = " *(Tomorrow)*" if rolled_to_tomorrow else ""
+        description_lines = [
+            f"# <t:{unix_ts}:t>",
+            f"**📅 <t:{unix_ts}:D>{day_hint}**  •  <t:{unix_ts}:R>",
+            "",
+            "*Auto-converted to **your** device's timezone*",
+        ]
+
+        content = None
+        allowed_mentions = discord.AllowedMentions.none()
+
+        if ping_rkdx:
+            if not interaction.guild or not interaction.channel:
+                return await interaction.response.send_message(
+                    "⚠️ `ping_rkdx` can only be used inside a server channel.",
+                    ephemeral=True,
+                )
+
+            perms = interaction.channel.permissions_for(interaction.guild.me)
+            if not perms.send_messages or not perms.embed_links:
+                return await interaction.response.send_message(
+                    "⚠️ I don't have **Send Messages** / **Embed Links** permission in this channel to send the reminder.",
+                    ephemeral=True,
+                )
+
+            role = discord.utils.find(
+                lambda r: r.name.lower() == TARGET_PING_ROLE_NAME.lower(),
+                interaction.guild.roles,
+            )
+            if not role:
+                return await interaction.response.send_message(
+                    f"⚠️ Could not find the **{TARGET_PING_ROLE_NAME}** role in this server.",
+                    ephemeral=True,
+                )
+
+            remind_at = target_utc - timedelta(minutes=REMIND_BEFORE_MINUTES)
+            if remind_at <= now_utc:
+                content = role.mention
+                allowed_mentions = discord.AllowedMentions(roles=[role])
+                description_lines.append(
+                    f"🔔 Pinged **@{TARGET_PING_ROLE_NAME}** (starting soon!)."
+                )
+            else:
+                await time_reminders_col.insert_one(
+                    {
+                        "channel_id": interaction.channel_id,
+                        "guild_id": interaction.guild_id,
+                        "role_id": role.id,
+                        "target_unix": unix_ts,
+                        "remind_at": remind_at,
+                        "note": note,
+                        "caller_ign": caller_ign,
+                        "sent": False,
+                        "retry_count": 0,
+                        "expire_at": target_utc + timedelta(days=1),
+                    }
+                )
+                description_lines.append(
+                    f"🔔 Will ping **@{TARGET_PING_ROLE_NAME}** 5 mins before (<t:{int(remind_at.timestamp())}:t>)."
+                )
+
         embed = discord.Embed(
             title=title,
-            description=(
-                f"# <t:{unix_ts}:t>\n"
-                f"**📅 <t:{unix_ts}:D>**  •  <t:{unix_ts}:R>\n\n"
-                f"*Auto-converted to **your** device's timezone*"
-            ),
+            description="\n".join(description_lines),
             color=discord.Color.from_rgb(88, 101, 242),
         )
         embed.set_footer(
@@ -109,7 +313,11 @@ class TimezoneConverterCog(commands.Cog):
             )
         )
 
-        await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(
+            content=content,
+            embed=embed,
+            allowed_mentions=allowed_mentions,
+        )
 
 
 async def setup(bot: commands.Bot):
