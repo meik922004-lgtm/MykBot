@@ -21,6 +21,9 @@ TIME_PATTERN = re.compile(
     r"^\s*(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)?\s*$",
     re.IGNORECASE,
 )
+DATE_PATTERN = re.compile(
+    r"^\s*(?P<day>\d{1,2})[/-](?P<month>\d{1,2})(?:[/-](?P<year>\d{2,4}))?\s*$"
+)
 
 
 def parse_user_time(time_str: str) -> Optional[tuple[int, int]]:
@@ -51,39 +54,108 @@ def parse_user_time(time_str: str) -> Optional[tuple[int, int]]:
     return hour, minute
 
 
+def parse_user_date(date_str: str, now_local: datetime) -> Optional[tuple[int, int, int]]:
+    """Parse 'DD/MM', 'DD/MM/YYYY', 'today', 'tomorrow', or '+Nd' into (year, month, day)."""
+    raw = date_str.strip().lower()
+    if not raw or raw in ("today", "hôm nay", "hom nay"):
+        return now_local.year, now_local.month, now_local.day
+
+    if raw in ("tomorrow", "tmrw", "tmr", "ngày mai", "ngay mai", "+1", "+1d"):
+        tmr = now_local + timedelta(days=1)
+        return tmr.year, tmr.month, tmr.day
+
+    plus_match = re.match(r"^\+(\d+)d?$", raw)
+    if plus_match:
+        target = now_local + timedelta(days=int(plus_match.group(1)))
+        return target.year, target.month, target.day
+
+    match = DATE_PATTERN.match(raw)
+    if not match:
+        return None
+
+    day = int(match.group("day"))
+    month = int(match.group("month"))
+    year_str = match.group("year")
+
+    if year_str:
+        year = int(year_str)
+        if year < 100:
+            year += 2000
+    else:
+        year = now_local.year
+        # Nếu đang cuối năm (tháng 12) mà đặt sang tháng 1 thì tự động hiểu là năm sau
+        if month < now_local.month and (now_local.month - month) >= 6:
+            year += 1
+
+    try:
+        datetime(year, month, day)
+    except ValueError:
+        return None
+
+    return year, month, day
+
+
+def format_tz_label(raw_tz, offset: float) -> str:
+    """Format timezone cleanly as UTC+X / UTC-X."""
+    if raw_tz is not None:
+        s = str(raw_tz).strip()
+        if s and not re.match(r"^[+-]?\d+(?:\.\d+)?$", s):
+            return s
+    return f"UTC{offset:+g}"
+
+
 class QuickTimeModal(discord.ui.Modal, title="🕒 Set a Local Time"):
-    """Popup form opened directly by /time or the Set Another Time button."""
+    """Popup form pre-filled with the caller's current local date and time."""
 
-    time_input = discord.ui.TextInput(
-        label="Time (e.g., 21:30, 9:30pm, 8am)",
-        placeholder="21:30 or 9:30pm",
-        required=True,
-        max_length=15,
-    )
-    note_input = discord.ui.TextInput(
-        label="Event / Note (optional)",
-        placeholder="e.g., Holy Beast Run",
-        required=False,
-        max_length=80,
-    )
-    ping_input = discord.ui.TextInput(
-        label="Ping @RKDX addict 5m before? (yes/no)",
-        placeholder="Leave blank for No, or type 'yes'",
-        required=False,
-        max_length=5,
-    )
-
-    def __init__(self, cog: "TimezoneConverterCog"):
+    def __init__(self, cog: "TimezoneConverterCog", caller_doc: dict):
         super().__init__()
         self.cog = cog
+        self.caller_doc = caller_doc
+
+        offset = float(caller_doc["tz_offset"])
+        now_local = datetime.now(timezone(timedelta(hours=offset)))
+
+        self.title_input = discord.ui.TextInput(
+            label="Title / Event",
+            placeholder="e.g., RKDX Saturday, Holy Beast Run",
+            required=False,
+            max_length=80,
+        )
+        self.date_input = discord.ui.TextInput(
+            label="Date (DD/MM or DD/MM/YYYY)",
+            placeholder="e.g., 20/12 or tomorrow",
+            default=now_local.strftime("%d/%m"),
+            required=True,
+            max_length=15,
+        )
+        self.time_input = discord.ui.TextInput(
+            label="Time (HH:MM or AM/PM)",
+            placeholder="e.g., 21:30, 9:30pm, 8am",
+            default=now_local.strftime("%H:%M"),
+            required=True,
+            max_length=15,
+        )
+        self.ping_input = discord.ui.TextInput(
+            label="Ping @RKDX addict 5m before? (yes/no)",
+            placeholder="Type 'yes' to enable, leave blank for No",
+            required=False,
+            max_length=5,
+        )
+
+        self.add_item(self.title_input)
+        self.add_item(self.date_input)
+        self.add_item(self.time_input)
+        self.add_item(self.ping_input)
 
     async def on_submit(self, interaction: discord.Interaction):
         ping_text = self.ping_input.value.strip().lower()
         ping_rkdx = ping_text in ("yes", "y", "true", "1", "co", "có")
         await self.cog.handle_time_request(
             interaction=interaction,
+            caller_doc=self.caller_doc,
+            date_input=self.date_input.value.strip(),
             time_input=self.time_input.value.strip(),
-            note=self.note_input.value.strip() or None,
+            note=self.title_input.value.strip() or None,
             ping_rkdx=ping_rkdx,
         )
 
@@ -104,11 +176,11 @@ class TimePostActionView(discord.ui.View):
     async def set_another_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        await interaction.response.send_modal(QuickTimeModal(self.cog))
+        await self.cog.open_time_modal(interaction)
 
 
 class TimezoneConverterCog(commands.Cog):
-    """Display a user-inputted time using Discord's dynamic local timestamps and schedule 5-min alerts."""
+    """Display a user-inputted date & time in everyone's local timezone with optional 5-min alerts."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -142,6 +214,21 @@ class TimezoneConverterCog(commands.Cog):
         if isinstance(channel, (discord.TextChannel, discord.Thread)):
             return channel
         return None
+
+    async def open_time_modal(self, interaction: discord.Interaction):
+        """Verify user profile/timezone first; cancel with reminder if not set."""
+        caller_doc = await players_col.find_one(
+            {"user_id": interaction.user.id},
+            {"tz_offset": 1, "timezone": 1, "ign": 1},
+        )
+        if not caller_doc or caller_doc.get("tz_offset") is None:
+            return await interaction.response.send_message(
+                "⚠️ **Profile not found!** You haven't set up your profile/timezone yet.\n"
+                "Please run `/menu` → **Profile & Timezone** → **Setup / Edit Profile** first, then try `/time` again.",
+                ephemeral=True,
+            )
+
+        await interaction.response.send_modal(QuickTimeModal(self, caller_doc))
 
     @tasks.loop(seconds=30)
     async def check_time_reminders(self):
@@ -192,7 +279,7 @@ class TimezoneConverterCog(commands.Cog):
                 title="⏰ 5-Minute Reminder!" if now_unix < unix_ts else "⏰ Starting Now!",
                 description=(
                     f"# <t:{unix_ts}:t>\n"
-                    f"Get ready! {label} starts <t:{unix_ts}:R>."
+                    f"Get ready! {label} (<t:{unix_ts}:R> - <t:{unix_ts}:F>)"
                 ),
                 color=discord.Color.orange(),
             )
@@ -231,52 +318,48 @@ class TimezoneConverterCog(commands.Cog):
     async def handle_time_request(
         self,
         interaction: discord.Interaction,
+        caller_doc: dict,
+        date_input: str,
         time_input: str,
         note: Optional[str] = None,
         ping_rkdx: bool = False,
     ):
-        parsed = parse_user_time(time_input)
-        if not parsed:
+        caller_offset = float(caller_doc["tz_offset"])
+        caller_tz_label = format_tz_label(caller_doc.get("timezone"), caller_offset)
+        caller_ign = caller_doc.get("ign")
+        if not caller_ign or caller_ign == "Not Set":
+            caller_ign = interaction.user.display_name
+
+        caller_tz = timezone(timedelta(hours=caller_offset))
+        now_local = datetime.now(caller_tz)
+
+        parsed_date = parse_user_date(date_input, now_local)
+        if not parsed_date:
+            return await interaction.response.send_message(
+                "❌ Invalid date format! Please use `DD/MM`, `DD/MM/YYYY`, or `tomorrow`.\n"
+                "**Examples:** `20/12`, `25/12/2026`, `tomorrow`, `+1d`",
+                ephemeral=True,
+            )
+
+        parsed_time = parse_user_time(time_input)
+        if not parsed_time:
             return await interaction.response.send_message(
                 "❌ Invalid time format! Please use `HH:MM` or `AM/PM`.\n"
                 "**Examples:** `21:30`, `9:30pm`, `8am`",
                 ephemeral=True,
             )
 
-        caller_doc = await players_col.find_one(
-            {"user_id": interaction.user.id},
-            {"tz_offset": 1, "timezone": 1, "ign": 1},
-        )
-        if not caller_doc or caller_doc.get("tz_offset") is None:
-            return await interaction.response.send_message(
-                "⚠️ You haven't set your timezone yet!\n"
-                "Please open `/menu` → **Profile & Timezone** → **Change Timezone** first.",
-                ephemeral=True,
-            )
-
-        caller_offset = float(caller_doc["tz_offset"])
-        caller_tz_label = caller_doc.get("timezone") or f"UTC{caller_offset:+g}"
-        caller_ign = caller_doc.get("ign") or interaction.user.display_name
-
-        hour, minute = parsed
-        caller_tz = timezone(timedelta(hours=caller_offset))
-        now_local = datetime.now(caller_tz)
-        target_local = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-
-        rolled_to_tomorrow = False
-        if ping_rkdx and target_local <= now_local:
-            target_local += timedelta(days=1)
-            rolled_to_tomorrow = True
-
+        year, month, day = parsed_date
+        hour, minute = parsed_time
+        target_local = datetime(year, month, day, hour, minute, 0, tzinfo=caller_tz)
         target_utc = target_local.astimezone(timezone.utc)
         now_utc = datetime.now(timezone.utc)
         unix_ts = int(target_utc.timestamp())
 
         title = f"🕒 {note}" if note else "🕒 Local Time"
-        day_hint = " *(Tomorrow)*" if rolled_to_tomorrow else ""
         description_lines = [
             f"# <t:{unix_ts}:t>",
-            f"**📅 <t:{unix_ts}:D>{day_hint}**  •  <t:{unix_ts}:R>",
+            f"**(<t:{unix_ts}:R> - <t:{unix_ts}:F>)**",
             "",
             "*Auto-converted to **your** device's timezone*",
         ]
@@ -288,6 +371,12 @@ class TimezoneConverterCog(commands.Cog):
             if not interaction.guild or not interaction.channel:
                 return await interaction.response.send_message(
                     "⚠️ Ping option can only be used inside a server channel.",
+                    ephemeral=True,
+                )
+
+            if target_utc <= now_utc:
+                return await interaction.response.send_message(
+                    "⚠️ You cannot schedule a ping for a time in the past! Please pick a future date/time.",
                     ephemeral=True,
                 )
 
@@ -341,8 +430,8 @@ class TimezoneConverterCog(commands.Cog):
         )
         embed.set_footer(
             text=(
-                f"Set by {caller_ign} ({caller_tz_label}: "
-                f"{target_local.strftime('%H:%M')} / {target_local.strftime('%I:%M %p').lstrip('0')})"
+                f"Created by {caller_ign} • Profile Timezone: {caller_tz_label} "
+                f"({target_local.strftime('%d/%m %H:%M')} / {target_local.strftime('%I:%M %p').lstrip('0')})"
             )
         )
 
@@ -355,10 +444,10 @@ class TimezoneConverterCog(commands.Cog):
 
     @app_commands.command(
         name="time",
-        description="Open a form to post a time converted to everyone's local timezone.",
+        description="Open a form to post a date & time converted to everyone's local timezone.",
     )
     async def time_cmd(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(QuickTimeModal(self))
+        await self.open_time_modal(interaction)
 
 
 async def setup(bot: commands.Bot):
